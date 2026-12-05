@@ -48,9 +48,27 @@ pub fn Spectrum::mean(self : Spectrum) -> Double {
 ///|
 /// RMS with respect to uniform solid angle, not unweighted latitude samples.
 pub fn Spectrum::rms(self : Spectrum) -> Result[Double, HarmonicError] {
-  match self.energy() {
-    Ok(e) => Ok((e / (4.0 * @math.PI)).sqrt())
-    Err(e) => Err(e)
+  // RMS can be representable even when the squared energy is not.
+  let mut scale = 0.0
+  let mut squared = 0.0
+  for value in self.coefficients {
+    let magnitude = value.abs()
+    if magnitude > 0.0 {
+      if magnitude > scale {
+        let ratio = scale / magnitude
+        squared = 1.0 + squared * ratio * ratio
+        scale = magnitude
+      } else {
+        let ratio = magnitude / scale
+        squared = squared + ratio * ratio
+      }
+    }
+  }
+  let result = scale * (squared / (4.0 * @math.PI)).sqrt()
+  if finite(result) {
+    Ok(result)
+  } else {
+    Err(InvalidInput("spectrum RMS overflow"))
   }
 }
 

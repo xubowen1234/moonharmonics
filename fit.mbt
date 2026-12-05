@@ -31,7 +31,8 @@ pub fn FitResult::diagonal_ratio(self : FitResult) -> Double {
 ///|
 /// Minimize sum_i weights[i]*(f(direction[i])-values[i])^2.
 /// Dense solver is deliberately limited to degree<=12 and at most 4096 rows.
-/// Zero weights are permitted; negative/nonfinite weights and rank deficiency are errors.
+/// Zero weights are permitted and ignored after finite-data validation.
+/// Negative/nonfinite weights and rank deficiency are errors.
 /// rank_tolerance is relative to the first pivot and must lie in [1.0e-15,1.0e-2].
 pub fn fit_weighted(
   degree : Int32,
@@ -60,30 +61,54 @@ pub fn fit_weighted(
     return Err(InvalidInput("invalid relative QR rank tolerance"))
   }
   let mut max_weight = 0.0
-  let mut value_scale = 0.0
+  let mut active_rows = 0
   for i = 0; i < rows; i = i + 1 {
     if !finite(values[i]) || !finite(weights[i]) || weights[i] < 0.0 {
       return Err(InvalidInput("fit data or weights invalid"))
     }
     max_weight = @cmp.maximum(max_weight, weights[i])
-    value_scale = @cmp.maximum(value_scale, values[i].abs())
+    if weights[i] > 0.0 {
+      active_rows = active_rows + 1
+    }
   }
   if max_weight == 0.0 {
     return Err(SingularSystem(0))
   }
-  if value_scale == 0.0 {
-    value_scale = 1.0
+  // Zero-weight observations have no role in scaling, QR, rank or residuals.
+  // Keep validating them above so NaN/Inf input policy is unchanged.
+  if active_rows < cols {
+    return Err(SingularSystem(active_rows))
   }
   let matrix : Array[Array[Double]] = []
-  let rhs = Array::make(rows, 0.0)
+  let rhs : Array[Double] = []
+  let active_indices : Array[Int32] = []
+  let row_weights : Array[Double] = []
+  let sqrt_max_weight = max_weight.sqrt()
+  let mut value_scale = 0.0
   for i = 0; i < rows; i = i + 1 {
+    if weights[i] == 0.0 {
+      continue
+    }
     let row = real_basis(degree, directions[i]).unwrap()
-    let w = (weights[i] / max_weight).sqrt()
+    // sqrt(w/max_w) can underflow before sqrt; this order retains tiny rows.
+    let w = weights[i].sqrt() / sqrt_max_weight
     for j = 0; j < cols; j = j + 1 {
       row[j] = row[j] * w
     }
     matrix.push(row)
-    rhs[i] = values[i] / value_scale * w
+    // Scale the actual weighted RHS, not an unweighted outlier.
+    let weighted_value = values[i] * w
+    rhs.push(weighted_value)
+    value_scale = @cmp.maximum(value_scale, weighted_value.abs())
+    active_indices.push(i)
+    row_weights.push(w)
+  }
+  if value_scale == 0.0 {
+    value_scale = 1.0
+  }
+  let rows = active_rows
+  for i = 0; i < rows; i = i + 1 {
+    rhs[i] = rhs[i] / value_scale
   }
   let permutation = Array::make(cols, 0)
   for j = 0; j < cols; j = j + 1 {
@@ -172,20 +197,44 @@ pub fn fit_weighted(
     Ok(s) => s
     Err(e) => return Err(e)
   }
-  // Residuals are scaled by input magnitude and maximum weight to limit overflow.
+  // Scaled sum-of-squares (LASSQ) avoids squaring tiny/huge residuals.
+  // Apply sqrt(weight) before subtracting, so a tiny positive weight can
+  // still make a huge observation's residual representable.
+  let mut residual_scale = 0.0
   let mut squared_error = 0.0
   let mut total_weight = 0.0
   for i = 0; i < rows; i = i + 1 {
-    let prediction = match spectrum.evaluate(directions[i]) {
+    let original = active_indices[i]
+    let prediction = match spectrum.evaluate(directions[original]) {
       Ok(v) => v
       Err(e) => return Err(e)
     }
-    let error = prediction / value_scale - values[i] / value_scale
-    let w = weights[i] / max_weight
-    squared_error = squared_error + w * error * error
-    total_weight = total_weight + w
+    let w = row_weights[i]
+    let predicted = prediction * w
+    let observed = values[original] * w
+    let difference = predicted - observed
+    // A single difference may overflow although its mean square is finite.
+    // Represent that difference as magnitude * factor without forming it.
+    let (magnitude, factor) = if finite(difference) {
+      (difference.abs(), 1.0)
+    } else {
+      let magnitude = @cmp.maximum(predicted.abs(), observed.abs())
+      (magnitude, (predicted / magnitude - observed / magnitude).abs())
+    }
+    if magnitude > 0.0 {
+      if magnitude > residual_scale {
+        let ratio = residual_scale / magnitude
+        squared_error = factor * factor + squared_error * ratio * ratio
+        residual_scale = magnitude
+      } else {
+        let ratio = magnitude / residual_scale * factor
+        squared_error = squared_error + ratio * ratio
+      }
+    }
+    total_weight = total_weight + w * w
   }
-  let weighted_rms = (squared_error / total_weight).sqrt() * value_scale
+  // Divide before rescaling: the norm can overflow even when RMS is finite.
+  let weighted_rms = residual_scale * (squared_error / total_weight).sqrt()
   if !finite(weighted_rms) {
     return Err(InvalidInput("fit residual overflow"))
   }

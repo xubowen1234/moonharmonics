@@ -8,10 +8,10 @@ MoonHarmonics 是 MoonBit 的实球谐分析与谱算子库，用于把单位球
 
 本项目使用 `moonc 1.0.0-rc1+3c0520448`（`moon` / `moonrun 0.1.20261126`）。CI 固定同一官方工具链，覆盖 `wasm-gc`、`wasm`、`js`、Linux `native`。JS 运行需要 Node.js；Windows native 需要 MSVC C++ 工具和 Windows SDK。本机缺少该工具链，不能把 Windows native 构建计为本地通过。
 
-本发布版本为 `0.2.2`，包含 DH1、SO(3) 旋转与约定转换能力。发布后可使用以下命令安装：
+本发布版本为 `0.2.3`，包含 DH1、SO(3) 旋转与约定转换能力。发布后可使用以下命令安装：
 
 ```sh
-moon add xubowen1234/moonharmonics@0.2.2
+moon add xubowen1234/moonharmonics@0.2.3
 ```
 
 在消费包的 `moon.pkg` 添加：
@@ -20,7 +20,7 @@ moon add xubowen1234/moonharmonics@0.2.2
 import {
   "xubowen1234/moonharmonics" @h,
 }
-options(is_main: true)
+pkgtype(kind: "executable")
 ```
 
 写入 `main.mbt`，在消费模块根执行 `moon run . --target wasm-gc`：
@@ -118,16 +118,19 @@ moon build --target wasm-gc --deny-warn
 moon test --target wasm-gc --deny-warn
 ```
 
-将目标替换为 `wasm`、`js` 或 `native` 可复核其他后端。当前 33 个测试用例。测试包括全部 4225 模式索引、解析一阶/二阶基、64 阶加法定理及反演、Gauss 求积多项式精度、DH1 面积与 0/1/4/12/32/64 阶正反变换、Parseval、独立解析场、旋转相位、SO(3) 逆变换/组合/逐带能量及 64 阶稳定性、18 种约定往返和独立带标记、Poisson 符号、梯度极点极限、病态拟合拒绝、JSON 歧义、溢出和错误输入。测试用例内部遍历大量模式，测试数量不等于数值比较数量。
+将目标替换为 `wasm`、`js` 或 `native` 可复核其他后端。当前 41 个测试用例。测试包括全部 4225 模式索引、解析一阶/二阶基、64 阶加法定理及反演、Gauss 求积多项式精度、DH1 面积与 0/1/4/12/32/64 阶正反变换、Parseval、独立解析场、旋转相位、SO(3) 逆变换/组合/逐带能量及 64 阶稳定性、18 种约定往返和独立带标记、Poisson 符号、梯度极点极限、病态拟合拒绝、JSON 歧义、溢出和错误输入。测试用例内部遍历大量模式，测试数量不等于数值比较数量。
 
 开发验证脚本另外使用 SciPy 作为独立参考（不是运行时依赖）：
 
 ```sh
 python -m pip install numpy==2.3.4 scipy==1.16.3
 python scripts/reference_check.py --target wasm-gc
+python scripts/fit_reference_check.py --target wasm-gc
 ```
 
 它独立比较 64 阶实基、256 节点求积、16 阶 Gauss–Legendre 与 DH1 正反变换、解析导数、64 阶 Lambertian 系数和带噪声加权拟合，并用独立三维旋转后的 SciPy 球谐验证 64 阶旋转，使用稠密 Padé 矩阵指数对照最高阶系数，逐项验证 18 种约定的导入与导出。每个后端执行 112,152 次标量比较。拟合参考使用 SVD，区别于本库 QR。脚本打印实际比较数量及最大绝对误差；阈值和输入在脚本中固定，不能用一次往返测试替代独立参考。详细输入与实测误差见仓库 `docs/numerical-validation.md`。
+
+加权拟合允许零权重：对应有限值样本在输入校验后从缩放、QR、秩和残差计算中排除，不影响结果；非有限观测值即使权重为零也会被拒绝。正权重先开方再归一化，残差采用缩放平方和，避免提前计算权重比或残差平方造成下溢/溢出。全部权重为零、有效样本不足或秩不足仍返回错误。额外的拟合参考脚本使用独立 SVD 与 800 位 Decimal 统计检查 35 组、385 次标量比较，覆盖不同尺度和零权重变体，不改变运行时依赖。谱 `rms()` 同样采用稳定范数，不要求平方能量中间值可表示；能量接口自身范围不变。
 
 ## 边界、复杂度与许可
 

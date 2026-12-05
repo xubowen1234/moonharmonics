@@ -30,7 +30,10 @@ jobs:
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
       - name: Verify toolchain and formatting
         run: |
-          moon version --all
+          moon version --all | tee "$RUNNER_TEMP/moon-version.txt"
+          grep -F "moonc v1.0.0-rc1+3c0520448" "$RUNNER_TEMP/moon-version.txt"
+          grep -F "moon 0.1.20261126" "$RUNNER_TEMP/moon-version.txt"
+          grep -F "moonrun 0.1.20261126" "$RUNNER_TEMP/moon-version.txt"
           moon info
           moon fmt --check
           git diff --exit-code -- '*.mbti' '*.mbt' 'moon.mod' 'moon.pkg'
@@ -48,3 +51,4 @@ jobs:
         run: |
           python -m pip install 'numpy==2.3.4' 'scipy==1.16.3'
           python scripts/reference_check.py --target ${{ matrix.target }}
+          python scripts/fit_reference_check.py --target ${{ matrix.target }}
