@@ -89,6 +89,6 @@ pub fn Direction::distance(self : Direction, other : Direction) -> Double {
   let cross_x = b * z - c * y
   let cross_y = c * x - a * z
   let cross_z = a * y - b * x
-  let sine = (cross_x * cross_x + cross_y * cross_y + cross_z * cross_z).sqrt()
+  let sine = @math.hypot(@math.hypot(cross_x, cross_y), cross_z)
   @math.atan2(sine, a * x + b * y + c * z)
 }

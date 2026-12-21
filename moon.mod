@@ -1,6 +1,6 @@
 name = "xubowen1234/moonharmonics"
 
-version = "0.2.3"
+version = "0.2.4"
 
 readme = "README.md"
 

@@ -173,3 +173,54 @@ test "fit RMS stays finite when one residual exceeds Double range" {
   )
   close(fitted.weighted_rms() / 1.0e308, 1.62.sqrt(), 1.0e-13)
 }
+
+///|
+test "constant fit preserves tiny contributions in both row orders" {
+  let direction = Direction::new(0.7, 0.2).unwrap()
+  for sign in [-1.0, 1.0] {
+    let fit = fit_weighted(
+      0,
+      [direction, direction, direction],
+      [sign * 1.0e308, -1.0e308, 0.0],
+      [1.0e-308, 0.0, 1.0e308],
+    ).unwrap()
+    close(
+      fit.spectrum().values()[0] / 1.0e-308,
+      sign * (4.0 * @math.PI).sqrt(),
+      1.0e-13,
+    )
+    close(fit.weighted_rms(), 1.0, 1.0e-13)
+  }
+}
+
+///|
+test "constant fit retains a small mean between cancelling samples" {
+  let direction = Direction::new(0.7, 0.2).unwrap()
+  for
+    values in [
+      [1.0e100, 3.0, -1.0e100],
+      [3.0, -1.0e100, 1.0e100],
+      [-1.0e100, 1.0e100, 3.0],
+    ] {
+    let fit = fit_weighted(0, Array::make(3, direction), values, [1.0, 1.0, 1.0]).unwrap()
+    close(fit.spectrum().mean(), 1.0, 1.0e-14)
+    close(fit.weighted_rms() / 1.0e100, (2.0 / 3.0).sqrt(), 1.0e-14)
+  }
+}
+
+///|
+test "constant fit measures residuals relative to a common offset" {
+  let d = Direction::new(0.7, 0.2).unwrap()
+  let exact = fit_weighted(0, [d, d, d], [0.1, 0.1, 0.1], [1.0, 1.0, 1.0]).unwrap()
+  assert_eq(exact.weighted_rms(), 0.0)
+  let step = @math.scalbn(1.0, -52)
+  for sign in [-1.0, 1.0] {
+    let near = fit_weighted(
+      0,
+      [d, d, d],
+      [sign, 1.0e308, sign * (1.0 + step)],
+      [1.0, 0.0, 1.0],
+    ).unwrap()
+    assert_eq(near.weighted_rms(), step / 2.0)
+  }
+}

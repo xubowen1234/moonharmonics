@@ -55,3 +55,15 @@ test "Cartesian directions retain near-pole inclinations across scales" {
     close(y, -4.0e-7, 1.0e-15)
   }
 }
+
+///|
+test "great-circle distance resolves tiny nonzero inclinations" {
+  let north = Direction::new(0.0, 0.0).unwrap()
+  for angle in [1.0e-12, 1.0e-200, 1.0e-300] {
+    for longitude in [0.0, 0.7, 3.1] {
+      let near = Direction::new(angle, longitude).unwrap()
+      close(north.distance(near) / angle, 1.0, 1.0e-14)
+      close(near.distance(north) / angle, 1.0, 1.0e-14)
+    }
+  }
+}

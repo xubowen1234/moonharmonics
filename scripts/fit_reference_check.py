@@ -34,7 +34,7 @@ def main():
     if run.returncode:
         raise RuntimeError(run.stderr)
     records = [json.loads(line) for line in run.stdout.splitlines() if line.startswith('{')]
-    assert len(records) == 35, len(records)
+    assert len(records) == 40, len(records)
     comparisons = 0
     max_coefficient_error = 0.0
     max_rms_error = 0.0

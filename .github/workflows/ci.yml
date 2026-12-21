@@ -26,14 +26,17 @@ jobs:
         shell: bash
         run: |
           curl --fail --show-error --location --retry 2 https://cli.moonbitlang.com/install/unix.sh -o "$RUNNER_TEMP/install-moonbit.sh"
-          bash "$RUNNER_TEMP/install-moonbit.sh" '1.0.0-rc1+3c0520448'
+          bash "$RUNNER_TEMP/install-moonbit.sh" '1.0.0-rc2+ca74ebe6d'
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
       - name: Verify toolchain and formatting
         run: |
           moon version --all | tee "$RUNNER_TEMP/moon-version.txt"
-          grep -F "moonc v1.0.0-rc1+3c0520448" "$RUNNER_TEMP/moon-version.txt"
-          grep -F "moon 0.1.20261126" "$RUNNER_TEMP/moon-version.txt"
-          grep -F "moonrun 0.1.20261126" "$RUNNER_TEMP/moon-version.txt"
+          command -v moonc
+          moonc -v
+          grep -F "moonc v1.0.0-rc2+ca74ebe6d" "$RUNNER_TEMP/moon-version.txt"
+          grep -F "moon 0.1.20261207" "$RUNNER_TEMP/moon-version.txt"
+          grep -F "moonrun 0.1.20261207" "$RUNNER_TEMP/moon-version.txt"
+          grep -F 'version = "1.0.0-rc2+ca74ebe6d"' "$HOME/.moon/lib/core/moon.mod"
           moon info
           moon fmt --check
           git diff --exit-code -- '*.mbti' '*.mbt' 'moon.mod' 'moon.pkg'

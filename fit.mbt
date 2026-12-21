@@ -1,5 +1,5 @@
 ///|
-/// Result of a full-rank weighted least-squares solve using column-pivoted Householder QR.
+/// Result of a full-rank weighted least-squares solve.
 pub struct FitResult {
   priv spectrum : Spectrum
   priv weighted_rms : Double
@@ -89,13 +89,15 @@ pub fn fit_weighted(
     if weights[i] == 0.0 {
       continue
     }
-    let row = real_basis(degree, directions[i]).unwrap()
     // sqrt(w/max_w) can underflow before sqrt; this order retains tiny rows.
     let w = weights[i].sqrt() / sqrt_max_weight
-    for j = 0; j < cols; j = j + 1 {
-      row[j] = row[j] * w
+    if degree > 0 {
+      let row = real_basis(degree, directions[i]).unwrap()
+      for j = 0; j < cols; j = j + 1 {
+        row[j] = row[j] * w
+      }
+      matrix.push(row)
     }
-    matrix.push(row)
     // Scale the actual weighted RHS, not an unweighted outlier.
     let weighted_value = values[i] * w
     rhs.push(weighted_value)
@@ -107,6 +109,56 @@ pub fn fit_weighted(
     value_scale = 1.0
   }
   let rows = active_rows
+  if degree == 0 {
+    let mut low = values[active_indices[0]]
+    let mut high = low
+    for i in active_indices {
+      low = @cmp.minimum(low, values[i])
+      high = @cmp.maximum(high, values[i])
+    }
+    let anchor = if high - low <= @cmp.maximum(low.abs(), high.abs()) * 0.5 {
+      low
+    } else {
+      0.0
+    }
+    let divisor = if value_scale > 1.0e304 { 4096.0 } else { 1.0 }
+    let mut sum = 0.0
+    let mut correction = 0.0
+    let mut total = 0.0
+    for index in 0..<rows {
+      let original = active_indices[index]
+      let weight = weights[original] / max_weight
+      let centered = values[original] - anchor
+      let term = if weight < 2.2250738585072014e-308 {
+        centered * row_weights[index] / divisor * row_weights[index]
+      } else {
+        centered * weight / divisor
+      }
+      let next = sum + term
+      correction += if sum.abs() >= term.abs() {
+        sum - next + term
+      } else {
+        term - next + sum
+      }
+      sum = next
+      total += weight
+    }
+    let offset = (sum + correction) / total * divisor
+    let mean = anchor + offset
+    let spectrum = match Spectrum::new(0, [mean * (4.0 * @math.PI).sqrt()]) {
+      Ok(result) => result
+      Err(error) => return Err(error)
+    }
+    return finish_fit(
+      spectrum,
+      1.0,
+      directions,
+      values,
+      active_indices,
+      row_weights,
+      Some((anchor, offset)),
+    )
+  }
   for i = 0; i < rows; i = i + 1 {
     rhs[i] = rhs[i] / value_scale
   }
@@ -197,21 +249,46 @@ pub fn fit_weighted(
     Ok(s) => s
     Err(e) => return Err(e)
   }
+  finish_fit(
+    spectrum,
+    min_pivot / first_pivot,
+    directions,
+    values,
+    active_indices,
+    row_weights,
+    None,
+  )
+}
+
+///|
+fn finish_fit(
+  spectrum : Spectrum,
+  diagonal_ratio : Double,
+  directions : Array[Direction],
+  values : Array[Double],
+  active_indices : Array[Int32],
+  row_weights : Array[Double],
+  constant : (Double, Double)?,
+) -> Result[FitResult, HarmonicError] {
   // Scaled sum-of-squares (LASSQ) avoids squaring tiny/huge residuals.
   // Apply sqrt(weight) before subtracting, so a tiny positive weight can
   // still make a huge observation's residual representable.
   let mut residual_scale = 0.0
   let mut squared_error = 0.0
   let mut total_weight = 0.0
-  for i = 0; i < rows; i = i + 1 {
+  for i in 0..<active_indices.length() {
     let original = active_indices[i]
-    let prediction = match spectrum.evaluate(directions[original]) {
-      Ok(v) => v
-      Err(e) => return Err(e)
+    let (prediction, observation) = match constant {
+      Some((anchor, offset)) => (offset, values[original] - anchor)
+      None =>
+        match spectrum.evaluate(directions[original]) {
+          Ok(value) => (value, values[original])
+          Err(error) => return Err(error)
+        }
     }
     let w = row_weights[i]
     let predicted = prediction * w
-    let observed = values[original] * w
+    let observed = observation * w
     let difference = predicted - observed
     // A single difference may overflow although its mean square is finite.
     // Represent that difference as magnitude * factor without forming it.
@@ -238,10 +315,5 @@ pub fn fit_weighted(
   if !finite(weighted_rms) {
     return Err(InvalidInput("fit residual overflow"))
   }
-  Ok({
-    spectrum,
-    weighted_rms,
-    rank: cols,
-    diagonal_ratio: min_pivot / first_pivot,
-  })
+  Ok({ spectrum, weighted_rms, rank: spectrum.size(), diagonal_ratio, })
 }
