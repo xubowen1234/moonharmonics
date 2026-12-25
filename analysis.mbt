@@ -45,14 +45,12 @@ fn analyze_rings(
       let v = values[ring * nphi + longitude] * scale * dphi
       for m = 0; m <= degree; m = m + 1 {
         let a = m.to_double() * phi
-        let ct = v * @math.cos(a) - cc[m]
-        let cn = cosine[m] + ct
-        cc[m] = cn - cosine[m] - ct
-        cosine[m] = cn
-        let st = v * @math.sin(a) - sc[m]
-        let sn = sine[m] + st
-        sc[m] = sn - sine[m] - st
-        sine[m] = sn
+        let ct = v * @math.cos(a)
+        cc[m] += sum_error(cosine[m], ct)
+        cosine[m] += ct
+        let st = v * @math.sin(a)
+        sc[m] += sum_error(sine[m], st)
+        sine[m] += st
       }
     }
     let q = normalized_legendre(degree, node(ring)).unwrap()
@@ -60,21 +58,24 @@ fn analyze_rings(
     for l = 0; l <= degree; l = l + 1 {
       for m = -l; m <= l; m = m + 1 {
         let order = if m < 0 { -m } else { m }
-        let fourier = if m < 0 { sine[order] } else { cosine[order] }
+        // Carry the low part across rings: combining it with the high
+        // part here loses it before opposite latitudes can cancel.
+        let (fourier, low) = if m < 0 {
+          (sine[order], sc[order])
+        } else {
+          (cosine[order], cc[order])
+        }
         let normalization = if m == 0 { 1.0 } else { 2.0.sqrt() }
         let i = index_of(l, m)
-        let term = weight * q[index_of(l, order)] * normalization * fourier -
-          corrections[i]
-        let next = result[i] + term
-        corrections[i] = next - result[i] - term
-        result[i] = next
+        let factor = weight * q[index_of(l, order)] * normalization
+        let term = factor * fourier
+        corrections[i] += sum_error(result[i], term) + factor * low
+        result[i] += term
       }
     }
   }
-  if scale != 1.0 {
-    for i in 0..<result.length() {
-      result[i] /= scale
-    }
+  for i in 0..<result.length() {
+    result[i] = (result[i] + corrections[i]) / scale
   }
   Spectrum::new(degree, result)
 }

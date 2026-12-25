@@ -29,6 +29,55 @@ pub fn FitResult::diagonal_ratio(self : FitResult) -> Double {
 }
 
 ///|
+/// Compensated weighted average of centered observations. Normalize weights
+/// within this group, not against the largest weight in some other group.
+fn group_offset(
+  indices : Array[Int32],
+  values : Array[Double],
+  weights : Array[Double],
+  anchor : Double,
+) -> Double {
+  let mut peak = 0.0
+  let mut max_weight = 0.0
+  for i in indices {
+    max_weight = @cmp.maximum(max_weight, weights[i])
+  }
+  // Choose headroom from the weighted data. A huge observation with
+  // tiny weight need not force the other terms into the subnormal range.
+  let root_weight = max_weight.sqrt()
+  for i in indices {
+    let w = weights[i].sqrt() / root_weight
+    peak = @cmp.maximum(peak, (values[i] - anchor).abs() * w)
+  }
+  let scale = if peak > 1.0e304 {
+    0x1.0p-12
+  } else if peak < 1.0e-280 {
+    0x1.0p128
+  } else {
+    1.0
+  }
+  let mut sum = 0.0
+  let mut correction = 0.0
+  let mut total = 0.0
+  let mut low = 0.0
+  for i in indices {
+    let weight = weights[i] / max_weight
+    let centered = values[i] - anchor
+    let term = if weight < 2.2250738585072014e-308 {
+      let w = weights[i].sqrt() / root_weight
+      centered * w * (scale * w)
+    } else {
+      centered * (weight * scale)
+    }
+    correction += sum_error(sum, term)
+    sum += term
+    low += sum_error(total, weight)
+    total += weight
+  }
+  (sum + correction) / (total + low) / scale
+}
+
+///|
 /// Minimize sum_i weights[i]*(f(direction[i])-values[i])^2.
 /// Dense solver is deliberately limited to degree<=12 and at most 4096 rows.
 /// Zero weights are permitted and ignored after finite-data validation.
@@ -63,6 +112,9 @@ pub fn fit_weighted(
   let mut max_weight = 0.0
   let mut anchor = 0.0
   let mut active_rows = 0
+  let mut largest = 0.0
+  let mut smallest = 1.0
+  let mut min_weight = 1.7976931348623157e308
   for i = 0; i < rows; i = i + 1 {
     if !finite(values[i]) || !finite(weights[i]) || weights[i] < 0.0 {
       return Err(InvalidInput("fit data or weights invalid"))
@@ -75,6 +127,12 @@ pub fn fit_weighted(
     }
     if weights[i] > 0.0 {
       active_rows = active_rows + 1
+      let magnitude = values[i].abs()
+      largest = @cmp.maximum(largest, magnitude)
+      if magnitude != 0.0 {
+        smallest = @cmp.minimum(smallest, magnitude)
+      }
+      min_weight = @cmp.minimum(min_weight, weights[i])
     }
   }
   if max_weight == 0.0 {
@@ -85,12 +143,33 @@ pub fn fit_weighted(
   if active_rows < cols {
     return Err(SingularSystem(active_rows))
   }
+  // A subnormal mean may round away before conversion to the DC
+  // coefficient, and rounding the prediction changes the residual too.
+  // Keep a common binary scale through centering, QR and RMS. Leave
+  // room for QR amplification and never scale an inactive observation.
+  let data_scale = if largest < 0x1.0p400 &&
+    (smallest < 0x1.0p-512 || min_weight / max_weight < 0x1.0p-512) {
+    0x1.0p512
+  } else {
+    1.0
+  }
+  let values = if data_scale == 1.0 {
+    values
+  } else {
+    Array::makei(rows, fn(i) {
+      if weights[i] == 0.0 {
+        0.0
+      } else {
+        values[i] * data_scale
+      }
+    })
+  }
+  anchor *= data_scale
   let matrix : Array[Array[Double]] = []
   let rhs : Array[Double] = []
   let active_indices : Array[Int32] = []
   let row_weights : Array[Double] = []
   let sqrt_max_weight = max_weight.sqrt()
-  let mut value_scale = 0.0
   for i = 0; i < rows; i = i + 1 {
     if weights[i] == 0.0 {
       continue
@@ -114,33 +193,8 @@ pub fn fit_weighted(
     row_weights.push(w)
   }
   let rows = active_rows
-  for i in 0..<rows {
-    let weighted = (values[active_indices[i]] - anchor) * row_weights[i]
-    rhs.push(weighted)
-    value_scale = @cmp.maximum(value_scale, weighted.abs())
-  }
-  if value_scale == 0.0 {
-    value_scale = 1.0
-  }
   if degree == 0 {
-    let divisor = if value_scale > 1.0e304 { 4096.0 } else { 1.0 }
-    let mut sum = 0.0
-    let mut correction = 0.0
-    let mut total = 0.0
-    for index in 0..<rows {
-      let original = active_indices[index]
-      let weight = weights[original] / max_weight
-      let centered = values[original] - anchor
-      let term = if weight < 2.2250738585072014e-308 {
-        centered * row_weights[index] / divisor * row_weights[index]
-      } else {
-        centered * weight / divisor
-      }
-      correction += sum_error(sum, term)
-      sum += term
-      total += weight
-    }
-    let offset = (sum + correction) / total * divisor
+    let offset = group_offset(active_indices, values, weights, anchor)
     let mean = anchor + offset
     let spectrum = match Spectrum::new(0, [mean * (4.0 * @math.PI).sqrt()]) {
       Ok(result) => result
@@ -155,7 +209,45 @@ pub fn fit_weighted(
       row_weights,
       anchor,
       Some(offset),
+      data_scale,
     )
+  }
+  // Identical basis rows have one fitted value. Their within-group
+  // scatter is constant in the objective, but large opposite observations
+  // can swamp the signal if transformed separately by Householder steps.
+  // Keep the original matrix, weights, pivot test and residual observations.
+  let groups : Map[(Double, Double, Double, Double), Array[Int32]] = Map([])
+  let offsets = Array::make(directions.length(), 0.0)
+  for i in active_indices {
+    let d = directions[i]
+    let key = if d.st == 0.0 {
+      (0.0, d.ct, 1.0, 0.0)
+    } else {
+      (d.st, d.ct, d.cp, d.sp)
+    }
+    match groups.get(key) {
+      Some(indices) => indices.push(i)
+      None => groups[key] = [i]
+    }
+  }
+  for _, indices in groups {
+    let offset = if indices.length() == 1 {
+      values[indices[0]] - anchor
+    } else {
+      group_offset(indices, values, weights, anchor)
+    }
+    for i in indices {
+      offsets[i] = offset
+    }
+  }
+  let mut value_scale = 0.0
+  for i in 0..<rows {
+    let weighted = offsets[active_indices[i]] * row_weights[i]
+    rhs.push(weighted)
+    value_scale = @cmp.maximum(value_scale, weighted.abs())
+  }
+  if value_scale == 0.0 {
+    value_scale = 1.0
   }
   for i = 0; i < rows; i = i + 1 {
     rhs[i] = rhs[i] / value_scale
@@ -287,6 +379,7 @@ pub fn fit_weighted(
     row_weights,
     anchor,
     None,
+    data_scale,
   )
 }
 
@@ -300,10 +393,12 @@ fn finish_fit(
   row_weights : Array[Double],
   anchor : Double,
   constant : Double?,
+  data_scale : Double,
 ) -> Result[FitResult, HarmonicError] {
   // Scaled sum-of-squares (LASSQ) avoids squaring tiny/huge residuals.
-  // Apply sqrt(weight) before subtracting, so a tiny positive weight can
-  // still make a huge observation's residual representable.
+  // Keep a common binary boost while products are small. Each weighted
+  // difference may round to zero even though their joint RMS is nonzero.
+  let mut boost = 0x1.0p512
   let mut residual_scale = 0.0
   let mut squared_error = 0.0
   let mut total_weight = 0.0
@@ -318,17 +413,19 @@ fn finish_fit(
         }
     }
     let w = row_weights[i]
-    let predicted = prediction * w
-    let observed = observation * w
-    let difference = predicted - observed
-    // A single difference may overflow although its mean square is finite.
-    // Represent that difference as magnitude * factor without forming it.
-    let (magnitude, factor) = if finite(difference) {
+    let difference = prediction - observation
+    // A difference can overflow even though the weighted RMS is finite.
+    let (raw, factor) = if finite(difference) {
       (difference.abs(), 1.0)
     } else {
-      let magnitude = @cmp.maximum(predicted.abs(), observed.abs())
-      (magnitude, (predicted / magnitude - observed / magnitude).abs())
+      let peak = @cmp.maximum(prediction.abs(), observation.abs())
+      (peak, (prediction / peak - observation / peak).abs())
     }
+    if boost != 1.0 && raw * w >= 1.0 {
+      residual_scale /= boost
+      boost = 1.0
+    }
+    let magnitude = raw * (w * boost)
     if magnitude > 0.0 {
       if magnitude > residual_scale {
         let ratio = residual_scale / magnitude
@@ -342,7 +439,9 @@ fn finish_fit(
     total_weight = total_weight + w * w
   }
   // Divide before rescaling: the norm can overflow even when RMS is finite.
-  let weighted_rms = residual_scale * (squared_error / total_weight).sqrt()
+  let weighted_rms = residual_scale *
+    (squared_error / total_weight).sqrt() /
+    boost
   if !finite(weighted_rms) {
     return Err(InvalidInput("fit residual overflow"))
   }
@@ -358,8 +457,15 @@ fn finish_fit(
     spectrum
   }
   Ok({
-    spectrum: restored,
-    weighted_rms,
+    spectrum: if data_scale == 1.0 {
+      restored
+    } else {
+      match restored.scale(1.0 / data_scale) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+    },
+    weighted_rms: weighted_rms / data_scale,
     rank: spectrum.size(),
     diagonal_ratio,
   })

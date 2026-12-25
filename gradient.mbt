@@ -35,16 +35,16 @@ pub fn Spectrum::gradient(
   self : Spectrum,
   direction : Direction,
 ) -> Result[TangentGradient, HarmonicError] {
-  let x = @math.cos(direction.theta)
-  let s = @math.sin(direction.theta)
-  if direction.theta == 0.0 || direction.theta == @math.PI {
+  let x = direction.ct
+  let s = direction.st
+  if s == 0.0 {
     let mut gx = 0.0
     let mut gy = 0.0
     for l = 1; l <= self.degree; l = l + 1 {
       let mut factor = -((2 * l + 1).to_double() *
       (l * (l + 1)).to_double() /
       (8.0 * @math.PI)).sqrt()
-      if direction.theta == @math.PI && l % 2 == 0 {
+      if x < 0.0 && l % 2 == 0 {
         factor = -factor
       }
       gx = gx + factor * self.coefficients[index_of(l, 1)]
@@ -87,10 +87,12 @@ pub fn Spectrum::gradient(
   let mut dp = 0.0
   for l = 0; l <= self.degree; l = l + 1 {
     dt = dt + self.coefficients[index_of(l, 0)] * s * derivative[index_of(l, 0)]
+    let mut c = 1.0
+    let mut sn = 0.0
     for m = 1; m <= l; m = m + 1 {
-      let angle = m.to_double() * direction.phi
-      let c = @math.cos(angle)
-      let sn = @math.sin(angle)
+      let (next_c, next_s) = direction.next_phase(c, sn)
+      c = next_c
+      sn = next_s
       let pos = self.coefficients[index_of(l, m)]
       let neg = self.coefficients[index_of(l, -m)]
       let shift = deferred * (m - 1)
@@ -102,8 +104,8 @@ pub fn Spectrum::gradient(
         polar_product(neg, azimuth * c, shift)
     }
   }
-  let cphi = @math.cos(direction.phi)
-  let sphi = @math.sin(direction.phi)
+  let cphi = direction.cp
+  let sphi = direction.sp
   let gx = x * cphi * dt - sphi * dp
   let gy = x * sphi * dt + cphi * dp
   let gz = -s * dt

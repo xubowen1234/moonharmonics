@@ -45,17 +45,21 @@ fn basis_terms(
   direction : Direction,
   amplitude : (Int32) -> Double,
 ) -> Array[Double] {
-  let (s, deferred) = polar_factors(direction.polar_sine())
-  let q = legendre_factors(degree, @math.cos(direction.theta), s)
+  let (s, deferred) = polar_factors(direction.st)
+  let q = legendre_factors(degree, direction.ct, s)
   for l in 0..<=degree {
     let i = index_of(l, 0)
     q[i] *= amplitude(i)
   }
   let root_two = 2.0.sqrt()
+  let mut c = 1.0
+  let mut sphi = 0.0
   for m = 1; m <= degree; m = m + 1 {
-    let angle = m.to_double() * direction.phi
-    let cosine = root_two * @math.cos(angle)
-    let sine = root_two * @math.sin(angle)
+    let (next_c, next_s) = direction.next_phase(c, sphi)
+    c = next_c
+    sphi = next_s
+    let cosine = root_two * c
+    let sine = root_two * sphi
     for l = m; l <= degree; l = l + 1 {
       let pos = index_of(l, m)
       let neg = index_of(l, -m)

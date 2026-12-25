@@ -3,6 +3,11 @@
 struct Direction {
   theta : Double
   phi : Double
+  // Do not reconstruct these from rounded atan2 results near an axis.
+  st : Double
+  ct : Double
+  cp : Double
+  sp : Double
 }
 
 ///|
@@ -26,7 +31,30 @@ pub fn Direction::new(
   // Keep a small negative longitude signed for trigonometry. Adding 2*pi
   // here can round an entire nonzero direction offset out of existence.
   let reduced = if phi.abs() < period { phi } else { signed_angle(phi) }
-  Ok({ theta, phi: reduced, })
+  Ok({
+    theta,
+    phi: reduced,
+    st: if theta == @math.PI {
+      0.0
+    } else {
+      @math.sin(theta)
+    },
+    ct: if theta == @math.PI / 2.0 {
+      0.0
+    } else {
+      @math.cos(theta)
+    },
+    cp: if reduced.abs() == @math.PI / 2.0 || reduced.abs() == 1.5 * @math.PI {
+      0.0
+    } else {
+      @math.cos(reduced)
+    },
+    sp: if reduced.abs() == @math.PI {
+      0.0
+    } else {
+      @math.sin(reduced)
+    },
+  })
 }
 
 ///|
@@ -48,8 +76,7 @@ pub fn Direction::phi(self : Direction) -> Double {
 ///|
 /// Return the Cartesian unit vector, with theta measured from the positive z axis.
 pub fn Direction::cartesian(self : Direction) -> (Double, Double, Double) {
-  let s = self.polar_sine()
-  (s * @math.cos(self.phi), s * @math.sin(self.phi), @math.cos(self.theta))
+  (self.st * self.cp, self.st * self.sp, self.ct)
 }
 
 ///|
@@ -66,20 +93,26 @@ pub fn Direction::from_cartesian(
   if scale == 0.0 {
     return Err(InvalidInput("zero vector has no direction"))
   }
-  let a = x / scale
-  let b = y / scale
   let c = z / scale
-  // acos(z / norm) rounds tiny but representable polar inclinations to zero.
-  // Scale the transverse norm separately so even its square cannot underflow.
-  let transverse_scale = @cmp.maximum(a.abs(), b.abs())
-  let transverse = if transverse_scale == 0.0 {
-    0.0
+  // Normalize azimuth separately, even when z dominates the vector.
+  let transverse_scale = @cmp.maximum(x.abs(), y.abs())
+  let (transverse, cp, sp) = if transverse_scale == 0.0 {
+    (0.0, 1.0, 0.0)
   } else {
-    let ax = a / transverse_scale
-    let by = b / transverse_scale
-    transverse_scale * (ax * ax + by * by).sqrt()
+    let a = x / transverse_scale
+    let b = y / transverse_scale
+    let length = (a * a + b * b).sqrt()
+    (transverse_scale / scale * length, a / length, b / length)
   }
-  Direction::new(@math.atan2(transverse, c), @math.atan2(b, a))
+  let norm = (transverse * transverse + c * c).sqrt()
+  Ok({
+    theta: @math.atan2(transverse, c),
+    phi: @math.atan2(sp, cp),
+    st: transverse / norm,
+    ct: c / norm,
+    cp,
+    sp,
+  })
 }
 
 ///|
@@ -108,11 +141,11 @@ fn signed_angle(angle : Double) -> Double {
 }
 
 ///|
-/// In the angle API pi denotes the exact south pole, not a tiny latitude circle.
-fn Direction::polar_sine(self : Direction) -> Double {
-  if self.theta == @math.PI {
-    0.0
-  } else {
-    @math.sin(self.theta)
-  }
+/// Advance exp(i*m*phi) without rounding a small Cartesian offset away.
+fn Direction::next_phase(
+  self : Direction,
+  c : Double,
+  s : Double,
+) -> (Double, Double) {
+  (self.cp * c - self.sp * s, self.sp * c + self.cp * s)
 }

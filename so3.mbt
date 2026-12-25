@@ -59,21 +59,27 @@ pub fn Spectrum::rotate_y(
   let root_two = 2.0.sqrt()
   for l = 1; l <= self.degree; l = l + 1 {
     let n = 2 * l + 1
-    let mut scale = 0.0
-    for m = -l; m <= l; m = m + 1 {
-      scale = @cmp.maximum(scale, values[index_of(l, m)].abs())
+    // The generator is real: its real and imaginary subspaces never mix.
+    // A shared exponent can erase the weaker subspace before the first step.
+    let mut real_peak = values[index_of(l, 0)].abs()
+    let mut imag_peak = 0.0
+    for m = 1; m <= l; m = m + 1 {
+      real_peak = @cmp.maximum(real_peak, values[index_of(l, m)].abs())
+      imag_peak = @cmp.maximum(imag_peak, values[index_of(l, -m)].abs())
     }
-    if scale == 0.0 {
+    if real_peak == 0.0 && imag_peak == 0.0 {
       continue
     }
+    let real_scale = if real_peak == 0.0 { 1.0 } else { real_peak }
+    let imag_scale = if imag_peak == 0.0 { 1.0 } else { imag_peak }
     // Complex expansion a_m=(c_m-i*c_-m)/sqrt(2); a_-m=(-1)^m conj(a_m).
     let re = Array::make(n, 0.0)
     let im = Array::make(n, 0.0)
-    re[l] = values[index_of(l, 0)] / scale
+    re[l] = values[index_of(l, 0)] / real_scale
     for m = 1; m <= l; m = m + 1 {
       let sign = if m % 2 == 0 { 1.0 } else { -1.0 }
-      re[l + m] = values[index_of(l, m)] / scale / root_two
-      im[l + m] = -values[index_of(l, -m)] / scale / root_two
+      re[l + m] = values[index_of(l, m)] / real_scale / root_two
+      im[l + m] = -values[index_of(l, -m)] / imag_scale / root_two
       re[l - m] = sign * re[l + m]
       im[l - m] = -sign * im[l + m]
     }
@@ -115,10 +121,10 @@ pub fn Spectrum::rotate_y(
         }
       }
     }
-    values[index_of(l, 0)] = re[l] * scale
+    values[index_of(l, 0)] = re[l] * real_scale
     for m = 1; m <= l; m = m + 1 {
-      values[index_of(l, m)] = re[l + m] * root_two * scale
-      values[index_of(l, -m)] = -im[l + m] * root_two * scale
+      values[index_of(l, m)] = re[l + m] * root_two * real_scale
+      values[index_of(l, -m)] = -im[l + m] * root_two * imag_scale
     }
   }
   Spectrum::new(self.degree, values)

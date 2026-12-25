@@ -6,6 +6,9 @@ struct ProjectionAccumulator {
   degree : Int32
   sums : Array[Double]
   corrections : Array[Double]
+  // Separate exponent for tiny products, independent of the main sum.
+  tiny_sums : Array[Double]
+  tiny_corrections : Array[Double]
   mut weight : Double
   mut weight_correction : Double
   mut samples : Int32
@@ -23,6 +26,8 @@ pub fn ProjectionAccumulator::new(
     degree,
     sums: Array::make(count, 0.0),
     corrections: Array::make(count, 0.0),
+    tiny_sums: Array::make(count, 0.0),
+    tiny_corrections: Array::make(count, 0.0),
     weight: 0.0,
     weight_correction: 0.0,
     samples: 0,
@@ -46,32 +51,74 @@ pub fn ProjectionAccumulator::push(
   // The constant factor is 1/sqrt(4*pi). A product beyond four times the
   // Double range cannot give a finite DC term, but a smaller overflow can.
   let product = value * weight
+  if value != 0.0 && weight != 0.0 && product.abs() < 0x1.0p-512 {
+    // Boost before multiplying: even value*weight itself can round to 0.
+    let boosted = if value.abs() < weight {
+      value * 0x1.0p512 * weight
+    } else {
+      weight * 0x1.0p512 * value
+    }
+    let terms = basis_terms(self.degree, direction, fn(_) { boosted })
+    return self.accumulate(terms, weight, 1, None, tiny=true)
+  }
   let scale = if finite(product) { 1.0 } else { 4.0 }
   let amplitude = if scale == 1.0 { product } else { value / scale * weight }
   let factors = basis_terms(self.degree, direction, fn(_) { amplitude })
-  let next_sums = self.sums.copy()
-  let next_corrections = self.corrections.copy()
-  for i = 0; i < factors.length(); i = i + 1 {
-    let term = factors[i] * scale - self.corrections[i]
-    let next = self.sums[i] + term
-    if !finite(next) {
+  if scale != 1.0 {
+    for i in 0..<factors.length() {
+      factors[i] *= scale
+    }
+  }
+  self.accumulate(factors, weight, 1, None)
+}
+
+///|
+/// Merge both halves of a compensated sum. Stage every change before
+/// committing so a failed push, merge or self-merge is atomic.
+fn ProjectionAccumulator::accumulate(
+  self : ProjectionAccumulator,
+  terms : Array[Double],
+  weight : Double,
+  count : Int32,
+  partial : ProjectionAccumulator?,
+  tiny~ : Bool = false,
+) -> Result[Unit, HarmonicError] {
+  let target = if tiny { self.tiny_sums } else { self.sums }
+  let tail = if tiny { self.tiny_corrections } else { self.corrections }
+  let sums = target.copy()
+  let corrections = tail.copy()
+  for i in 0..<terms.length() {
+    corrections[i] += sum_error(sums[i], terms[i])
+    sums[i] += terms[i]
+    if partial is Some(other) {
+      corrections[i] += other.corrections[i]
+    }
+    if !finite(sums[i] + corrections[i]) {
       return Err(InvalidInput("projection coefficient overflow"))
     }
-    next_corrections[i] = next - self.sums[i] - term
-    next_sums[i] = next
   }
-  let term = weight - self.weight_correction
-  let next_weight = self.weight + term
-  if !finite(next_weight) {
+  let next_weight = self.weight + weight
+  let low = self.weight_correction +
+    sum_error(self.weight, weight) +
+    (if partial is Some(other) { other.weight_correction } else { 0.0 })
+  if !finite(next_weight + low) {
     return Err(InvalidInput("projection weight overflow"))
   }
-  for i = 0; i < factors.length(); i = i + 1 {
-    self.sums[i] = next_sums[i]
-    self.corrections[i] = next_corrections[i]
+  for i in 0..<terms.length() {
+    target[i] = sums[i]
+    tail[i] = corrections[i]
+    if partial is Some(other) {
+      // A boosted amplitude is at most one and |Y_lm| < 4 for l <= 64.
+      // Even at the sample limit the tiny bucket cannot overflow.
+      let term = other.tiny_sums[i]
+      let extra = other.tiny_corrections[i]
+      self.tiny_corrections[i] += sum_error(self.tiny_sums[i], term) + extra
+      self.tiny_sums[i] += term
+    }
   }
-  self.weight_correction = next_weight - self.weight - term
   self.weight = next_weight
-  self.samples = self.samples + 1
+  self.weight_correction = low
+  self.samples += count
   Ok(())
 }
 
@@ -82,7 +129,7 @@ pub fn ProjectionAccumulator::samples(self : ProjectionAccumulator) -> Int32 {
 
 ///|
 pub fn ProjectionAccumulator::weight(self : ProjectionAccumulator) -> Double {
-  self.weight
+  self.weight + self.weight_correction
 }
 
 ///|
@@ -93,7 +140,14 @@ pub fn ProjectionAccumulator::spectrum(
   if self.samples == 0 || self.weight == 0.0 {
     return Err(InvalidInput("projection has no positive measure"))
   }
-  Spectrum::new(self.degree, self.sums)
+  Spectrum::new(
+    self.degree,
+    Array::makei(self.sums.length(), fn(i) {
+      let high = self.sums[i] + self.corrections[i]
+      let low = self.tiny_sums[i] + self.tiny_corrections[i]
+      high + low * 0x1.0p-512
+    }),
+  )
 }
 
 ///|
@@ -109,30 +163,7 @@ pub fn ProjectionAccumulator::merge(
   if other.samples > 2_147_483_647 - self.samples {
     return Err(InvalidInput("projection sample counter overflow"))
   }
-  let sums = self.sums.copy()
-  let corrections = self.corrections.copy()
-  for i = 0; i < sums.length(); i = i + 1 {
-    let term = other.sums[i] - self.corrections[i]
-    let next = self.sums[i] + term
-    if !finite(next) {
-      return Err(InvalidInput("merged projection overflow"))
-    }
-    corrections[i] = next - self.sums[i] - term
-    sums[i] = next
-  }
-  let term = other.weight - self.weight_correction
-  let next_weight = self.weight + term
-  if !finite(next_weight) {
-    return Err(InvalidInput("merged weight overflow"))
-  }
-  for i = 0; i < sums.length(); i = i + 1 {
-    self.sums[i] = sums[i]
-    self.corrections[i] = corrections[i]
-  }
-  self.weight_correction = next_weight - self.weight - term
-  self.weight = next_weight
-  self.samples = self.samples + other.samples
-  Ok(())
+  self.accumulate(other.sums, other.weight, other.samples, Some(other))
 }
 
 ///|
