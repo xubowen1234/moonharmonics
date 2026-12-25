@@ -2,13 +2,13 @@
 /// A streaming weighted projection accumulator, with compensated sums per coefficient.
 /// Weights represent solid-angle quadrature, not statistical confidence weights.
 /// Arbitrary samples do not imply exact orthogonality; use fit_weighted for regression.
-pub struct ProjectionAccumulator {
-  priv degree : Int32
-  priv sums : Array[Double]
-  priv corrections : Array[Double]
-  priv mut weight : Double
-  priv mut weight_correction : Double
-  priv mut samples : Int32
+struct ProjectionAccumulator {
+  degree : Int32
+  sums : Array[Double]
+  corrections : Array[Double]
+  mut weight : Double
+  mut weight_correction : Double
+  mut samples : Int32
 }
 
 ///|
@@ -43,11 +43,16 @@ pub fn ProjectionAccumulator::push(
   if self.samples == 2_147_483_647 {
     return Err(InvalidInput("projection sample counter overflow"))
   }
-  let factors = real_basis(self.degree, direction).unwrap()
+  // The constant factor is 1/sqrt(4*pi). A product beyond four times the
+  // Double range cannot give a finite DC term, but a smaller overflow can.
+  let product = value * weight
+  let scale = if finite(product) { 1.0 } else { 4.0 }
+  let amplitude = if scale == 1.0 { product } else { value / scale * weight }
+  let factors = basis_terms(self.degree, direction, fn(_) { amplitude })
   let next_sums = self.sums.copy()
   let next_corrections = self.corrections.copy()
   for i = 0; i < factors.length(); i = i + 1 {
-    let term = value * weight * factors[i] - self.corrections[i]
+    let term = factors[i] * scale - self.corrections[i]
     let next = self.sums[i] + term
     if !finite(next) {
       return Err(InvalidInput("projection coefficient overflow"))
@@ -144,8 +149,35 @@ pub fn SphereGrid::inner_product(
     return Err(ShapeMismatch(self.size(), b.length()))
   }
   let products = Array::make(self.size(), 0.0)
-  for i = 0; i < products.length(); i = i + 1 {
+  let mut peak = 0.0
+  for i in 0..<products.length() {
+    if !finite(a[i]) || !finite(b[i]) {
+      return Err(InvalidInput("non-finite inner product sample"))
+    }
     products[i] = a[i] * b[i]
+    peak = @cmp.maximum(peak, products[i].abs())
   }
-  self.integrate(products)
+  // If even the largest product is tiny, scale a factor *before* multiplying.
+  // Conversely a sparse very large product may fit after quadrature weighting.
+  if peak >= 1.0e-280 && finite(peak) {
+    return self.integrate(products)
+  }
+  let scale = if finite(peak) { 0x1.0p128 } else { 0x1.0p-64 }
+  for i in 0..<products.length() {
+    let smaller = a[i].abs() <= b[i].abs()
+    products[i] = if smaller == (scale > 1.0) {
+      a[i] * scale * b[i]
+    } else {
+      b[i] * scale * a[i]
+    }
+  }
+  let result = match self.integrate(products) {
+    Ok(integral) => integral / scale
+    Err(e) => return Err(e)
+  }
+  if finite(result) {
+    Ok(result)
+  } else {
+    Err(InvalidInput("inner product overflow"))
+  }
 }

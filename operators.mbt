@@ -37,11 +37,23 @@ pub fn Spectrum::screened_poisson(
   if !finite(time) || time < 0.0 {
     return Err(InvalidInput("screening time must be finite and nonnegative"))
   }
-  let gains = Array::make(self.degree + 1, 1.0)
+  let values = self.values()
   for l = 1; l <= self.degree; l = l + 1 {
-    gains[l] = 1.0 / (1.0 + time * (l * (l + 1)).to_double())
+    // Divide numerator and denominator by large times. Neither t*lambda
+    // nor a subnormal reciprocal gain needs to be formed.
+    let lambda = (l * (l + 1)).to_double()
+    let divisor = if time > 1.0 {
+      lambda + 1.0 / time
+    } else {
+      1.0 + time * lambda
+    }
+    for m = -l; m <= l; m = m + 1 {
+      let i = index_of(l, m)
+      let numerator = if time > 1.0 { values[i] / time } else { values[i] }
+      values[i] = numerator / divisor
+    }
   }
-  self.filter_bands(gains)
+  Spectrum::new(self.degree, values)
 }
 
 ///|

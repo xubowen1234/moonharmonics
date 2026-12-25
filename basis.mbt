@@ -8,23 +8,63 @@ pub fn real_basis(
   if !valid_degree(degree) {
     return Err(InvalidDegree(degree))
   }
-  let q = legendre_factors(
-    degree,
-    @math.cos(direction.theta),
-    @math.sin(direction.theta),
-  )
+  Ok(basis_terms(degree, direction, fn(_) { 1.0 }))
+}
+
+///|
+/// Split sin(theta) into a mantissa and a binary exponent. For L <= 64,
+/// (1e-4)^L is still normal, so ordinary directions need no rescaling.
+/// Near a pole each recurrence for order m shares the exponent m*shift.
+fn polar_factors(s : Double) -> (Double, Int32) {
+  if s == 0.0 || s >= 1.0e-4 {
+    return (s, 0)
+  }
+  let shift = @math.log2(s).floor().to_int() + 1
+  (@math.scalbn(s, -shift), shift)
+}
+
+///|
+/// Restore the shared exponent only after including the normalized factor
+/// and the coefficient. Reserve headroom if their product itself overflows.
+fn polar_product(amplitude : Double, factor : Double, shift : Int32) -> Double {
+  let term = amplitude * factor
+  if shift == 0 {
+    term
+  } else if finite(term) {
+    @math.scalbn(term, shift)
+  } else {
+    @math.scalbn(amplitude * 0x1.0p-128 * factor, shift + 128)
+  }
+}
+
+///|
+/// Form one weighted term per signed mode without first rounding a tiny
+/// basis to zero. Used for field evaluation, directional encoding and projection.
+fn basis_terms(
+  degree : Int32,
+  direction : Direction,
+  amplitude : (Int32) -> Double,
+) -> Array[Double] {
+  let (s, deferred) = polar_factors(direction.polar_sine())
+  let q = legendre_factors(degree, @math.cos(direction.theta), s)
+  for l in 0..<=degree {
+    let i = index_of(l, 0)
+    q[i] *= amplitude(i)
+  }
   let root_two = 2.0.sqrt()
   for m = 1; m <= degree; m = m + 1 {
     let angle = m.to_double() * direction.phi
-    let c = root_two * @math.cos(angle)
-    let s = root_two * @math.sin(angle)
+    let cosine = root_two * @math.cos(angle)
+    let sine = root_two * @math.sin(angle)
     for l = m; l <= degree; l = l + 1 {
-      let value = q[index_of(l, m)]
-      q[index_of(l, m)] = value * c
-      q[index_of(l, -m)] = value * s
+      let pos = index_of(l, m)
+      let neg = index_of(l, -m)
+      let value = q[pos]
+      q[pos] = polar_product(amplitude(pos), value * cosine, deferred * m)
+      q[neg] = polar_product(amplitude(neg), value * sine, deferred * m)
     }
   }
-  Ok(q)
+  q
 }
 
 ///|

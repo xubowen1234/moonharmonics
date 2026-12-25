@@ -142,11 +142,8 @@ pub fn Spectrum::parseval_defect(
     }
     scale = @cmp.maximum(scale, v.abs())
   }
-  let squared = values.map(fn(v) {
-    let normalized = v / scale
-    normalized * normalized
-  })
-  let sampled = match grid.integrate(squared) {
+  let normalized = values.map(fn(v) { v / scale })
+  let sampled = match grid.inner_product(normalized, normalized) {
     Ok(e) => e
     Err(e) => return Err(e)
   }

@@ -31,11 +31,26 @@ pub fn Spectrum::heat(
   if !finite(time) || time < 0.0 {
     return Err(InvalidInput("heat time must be finite and nonnegative"))
   }
-  let gains = Array::make(self.degree + 1, 1.0)
+  let values = self.values()
   for l = 1; l <= self.degree; l = l + 1 {
-    gains[l] = @math.exp(-time * (l * (l + 1)).to_double())
+    // exp(-rate) may round to zero while a*exp(-rate) is still normal.
+    // Four shorter steps stay normal throughout the useful gain range.
+    let rate = time * (l * (l + 1)).to_double()
+    let split = rate > 700.0
+    let gain = if rate > 1500.0 {
+      0.0
+    } else if split {
+      @math.exp(-rate / 4.0)
+    } else {
+      @math.exp(-rate)
+    }
+    for m = -l; m <= l; m = m + 1 {
+      let i = index_of(l, m)
+      let v = values[i] * gain
+      values[i] = if split { v * gain * gain * gain } else { v }
+    }
   }
-  self.filter_bands(gains)
+  Spectrum::new(self.degree, values)
 }
 
 ///|

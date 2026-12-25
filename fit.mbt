@@ -1,10 +1,10 @@
 ///|
 /// Result of a full-rank weighted least-squares solve.
-pub struct FitResult {
-  priv spectrum : Spectrum
-  priv weighted_rms : Double
-  priv rank : Int32
-  priv diagonal_ratio : Double
+struct FitResult {
+  spectrum : Spectrum
+  weighted_rms : Double
+  rank : Int32
+  diagonal_ratio : Double
 }
 
 ///|
@@ -61,12 +61,18 @@ pub fn fit_weighted(
     return Err(InvalidInput("invalid relative QR rank tolerance"))
   }
   let mut max_weight = 0.0
+  let mut anchor = 0.0
   let mut active_rows = 0
   for i = 0; i < rows; i = i + 1 {
     if !finite(values[i]) || !finite(weights[i]) || weights[i] < 0.0 {
       return Err(InvalidInput("fit data or weights invalid"))
     }
-    max_weight = @cmp.maximum(max_weight, weights[i])
+    // A deterministic high-confidence origin for fitting small variations.
+    if weights[i] > max_weight ||
+      (weights[i] == max_weight && values[i] < anchor) {
+      max_weight = weights[i]
+      anchor = values[i]
+    }
     if weights[i] > 0.0 {
       active_rows = active_rows + 1
     }
@@ -98,29 +104,25 @@ pub fn fit_weighted(
       }
       matrix.push(row)
     }
-    // Scale the actual weighted RHS, not an unweighted outlier.
-    let weighted_value = values[i] * w
-    rhs.push(weighted_value)
-    value_scale = @cmp.maximum(value_scale, weighted_value.abs())
+    // Center only clustered data. Test the weighted displacement, so an
+    // insignificant outlier cannot spoil the precision of the dominant rows.
+    let delta = values[i] - anchor
+    if !finite(delta) || delta.abs() * w > anchor.abs() * 0.5 {
+      anchor = 0.0
+    }
     active_indices.push(i)
     row_weights.push(w)
+  }
+  let rows = active_rows
+  for i in 0..<rows {
+    let weighted = (values[active_indices[i]] - anchor) * row_weights[i]
+    rhs.push(weighted)
+    value_scale = @cmp.maximum(value_scale, weighted.abs())
   }
   if value_scale == 0.0 {
     value_scale = 1.0
   }
-  let rows = active_rows
   if degree == 0 {
-    let mut low = values[active_indices[0]]
-    let mut high = low
-    for i in active_indices {
-      low = @cmp.minimum(low, values[i])
-      high = @cmp.maximum(high, values[i])
-    }
-    let anchor = if high - low <= @cmp.maximum(low.abs(), high.abs()) * 0.5 {
-      low
-    } else {
-      0.0
-    }
     let divisor = if value_scale > 1.0e304 { 4096.0 } else { 1.0 }
     let mut sum = 0.0
     let mut correction = 0.0
@@ -134,13 +136,8 @@ pub fn fit_weighted(
       } else {
         centered * weight / divisor
       }
-      let next = sum + term
-      correction += if sum.abs() >= term.abs() {
-        sum - next + term
-      } else {
-        term - next + sum
-      }
-      sum = next
+      correction += sum_error(sum, term)
+      sum += term
       total += weight
     }
     let offset = (sum + correction) / total * divisor
@@ -156,7 +153,8 @@ pub fn fit_weighted(
       values,
       active_indices,
       row_weights,
-      Some((anchor, offset)),
+      anchor,
+      Some(offset),
     )
   }
   for i = 0; i < rows; i = i + 1 {
@@ -174,9 +172,13 @@ pub fn fit_weighted(
     let mut best = -1.0
     for j = k; j < cols; j = j + 1 {
       let mut squared = 0.0
+      let mut tail = 0.0
       for i = k; i < rows; i = i + 1 {
-        squared = squared + matrix[i][j] * matrix[i][j]
+        let term = matrix[i][j] * matrix[i][j]
+        tail += sum_error(squared, term)
+        squared += term
       }
+      squared += tail
       if squared > best {
         best = squared
         pivot = j
@@ -201,6 +203,23 @@ pub fn fit_weighted(
       permutation[k] = permutation[pivot]
       permutation[pivot] = temp
     }
+    // Put a large element at the head of the reflector. A tiny leading
+    // weight paired with a huge observation would otherwise subtract two
+    // huge RHS values to recover the much smaller projected signal.
+    let mut leader = k
+    for i in (k + 1)..<rows {
+      if matrix[i][k].abs() > matrix[leader][k].abs() {
+        leader = i
+      }
+    }
+    if leader != k {
+      let row = matrix[k]
+      matrix[k] = matrix[leader]
+      matrix[leader] = row
+      let y = rhs[k]
+      rhs[k] = rhs[leader]
+      rhs[leader] = y
+    }
     let alpha = if matrix[k][k] >= 0.0 { -norm } else { norm }
     let vector = Array::make(rows - k, 0.0)
     for i = k; i < rows; i = i + 1 {
@@ -208,23 +227,33 @@ pub fn fit_weighted(
     }
     vector[0] = vector[0] - alpha
     let mut squared = 0.0
+    let mut tail = 0.0
     for v in vector {
-      squared = squared + v * v
+      tail += sum_error(squared, v * v)
+      squared += v * v
     }
-    let beta = 2.0 / squared
+    let beta = 2.0 / (squared + tail)
     for j = k + 1; j < cols; j = j + 1 {
       let mut dot = 0.0
+      let mut correction = 0.0
       for i = k; i < rows; i = i + 1 {
-        dot = dot + vector[i - k] * matrix[i][j]
+        let term = vector[i - k] * matrix[i][j]
+        correction += sum_error(dot, term)
+        dot += term
       }
+      dot += correction
       for i = k; i < rows; i = i + 1 {
         matrix[i][j] = matrix[i][j] - beta * dot * vector[i - k]
       }
     }
     let mut dot = 0.0
+    let mut correction = 0.0
     for i = k; i < rows; i = i + 1 {
-      dot = dot + vector[i - k] * rhs[i]
+      let term = vector[i - k] * rhs[i]
+      correction += sum_error(dot, term)
+      dot += term
     }
+    dot += correction
     for i = k; i < rows; i = i + 1 {
       rhs[i] = rhs[i] - beta * dot * vector[i - k]
     }
@@ -256,6 +285,7 @@ pub fn fit_weighted(
     values,
     active_indices,
     row_weights,
+    anchor,
     None,
   )
 }
@@ -268,7 +298,8 @@ fn finish_fit(
   values : Array[Double],
   active_indices : Array[Int32],
   row_weights : Array[Double],
-  constant : (Double, Double)?,
+  anchor : Double,
+  constant : Double?,
 ) -> Result[FitResult, HarmonicError] {
   // Scaled sum-of-squares (LASSQ) avoids squaring tiny/huge residuals.
   // Apply sqrt(weight) before subtracting, so a tiny positive weight can
@@ -279,10 +310,10 @@ fn finish_fit(
   for i in 0..<active_indices.length() {
     let original = active_indices[i]
     let (prediction, observation) = match constant {
-      Some((anchor, offset)) => (offset, values[original] - anchor)
+      Some(offset) => (offset, values[original] - anchor)
       None =>
         match spectrum.evaluate(directions[original]) {
-          Ok(value) => (value, values[original])
+          Ok(value) => (value, values[original] - anchor)
           Err(error) => return Err(error)
         }
     }
@@ -315,5 +346,21 @@ fn finish_fit(
   if !finite(weighted_rms) {
     return Err(InvalidInput("fit residual overflow"))
   }
-  Ok({ spectrum, weighted_rms, rank: spectrum.size(), diagonal_ratio, })
+  // Evaluate residuals before adding the DC component back. The degree-zero
+  // path already constructed its spectrum directly from the weighted mean.
+  let restored = if constant is None && anchor != 0.0 {
+    let dc = (spectrum.mean() + anchor) * (4.0 * @math.PI).sqrt()
+    match spectrum.with_coefficient(0, 0, dc) {
+      Ok(result) => result
+      Err(error) => return Err(error)
+    }
+  } else {
+    spectrum
+  }
+  Ok({
+    spectrum: restored,
+    weighted_rms,
+    rank: spectrum.size(),
+    diagonal_ratio,
+  })
 }

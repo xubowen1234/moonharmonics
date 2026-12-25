@@ -1,10 +1,10 @@
 ///|
 /// Tensor quadrature: ascending cos(theta) rings and increasing uniform longitude.
 /// Flat index is ring*nphi+longitude. All sample arrays use exactly this order.
-pub struct SphereGrid {
-  priv degree : Int32
-  priv quadrature : Quadrature
-  priv nphi : Int32
+struct SphereGrid {
+  degree : Int32
+  quadrature : Quadrature
+  nphi : Int32
 }
 
 ///|
@@ -112,23 +112,68 @@ pub fn SphereGrid::integrate(
   self : SphereGrid,
   values : Array[Double],
 ) -> Result[Double, HarmonicError] {
-  if values.length() != self.size() {
-    return Err(ShapeMismatch(self.size(), values.length()))
+  integrate_rings(values, self.quadrature.weights, self.nphi)
+}
+
+///|
+/// Exact binary scaling leaves room for Fourier sums and solid angles,
+/// and keeps subnormal samples normal until the final rounding step.
+fn grid_scale(
+  values : Array[Double],
+  weights : Array[Double],
+  nphi : Int32,
+) -> Result[Double, HarmonicError] {
+  let size = weights.length() * nphi
+  if values.length() != size {
+    return Err(ShapeMismatch(size, values.length()))
   }
-  let mut sum = 0.0
-  let mut correction = 0.0
-  for i = 0; i < values.length(); i = i + 1 {
+  let mut peak = 0.0
+  for i in 0..<size {
     if !finite(values[i]) {
       return Err(InvalidInput("non-finite grid value"))
     }
-    let term = values[i] * self.weight(i).unwrap() - correction
-    let next = sum + term
-    correction = next - sum - term
-    sum = next
+    if weights[i / nphi] != 0.0 {
+      peak = @cmp.maximum(peak, values[i].abs())
+    }
   }
-  if !finite(sum) {
-    Err(InvalidInput("sphere integral overflow"))
+  Ok(
+    if peak > 1.0e300 {
+      0x1.0p-16
+    } else if peak < 1.0e-280 {
+      0x1.0p128
+    } else {
+      1.0
+    },
+  )
+}
+
+///|
+fn integrate_rings(
+  values : Array[Double],
+  weights : Array[Double],
+  nphi : Int32,
+) -> Result[Double, HarmonicError] {
+  let scale = match grid_scale(values, weights, nphi) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  let mut sum = 0.0
+  let mut correction = 0.0
+  for ring in 0..<weights.length() {
+    if weights[ring] == 0.0 {
+      continue
+    }
+    let weight = weights[ring] * 2.0 * @math.PI / nphi.to_double()
+    for j in 0..<nphi {
+      let term = values[ring * nphi + j] * scale * weight
+      correction += sum_error(sum, term)
+      sum += term
+    }
+  }
+  let integral = (sum + correction) / scale
+  if finite(integral) {
+    Ok(integral)
   } else {
-    Ok(sum)
+    Err(InvalidInput("sphere integral overflow"))
   }
 }

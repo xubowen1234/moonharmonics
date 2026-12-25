@@ -1,9 +1,9 @@
 ///|
 /// Cartesian tangent gradient on the unit sphere; unlike coordinate derivatives it is defined at poles.
-pub struct TangentGradient {
-  priv x : Double
-  priv y : Double
-  priv z : Double
+struct TangentGradient {
+  x : Double
+  y : Double
+  z : Double
 }
 
 ///|
@@ -37,7 +37,7 @@ pub fn Spectrum::gradient(
 ) -> Result[TangentGradient, HarmonicError] {
   let x = @math.cos(direction.theta)
   let s = @math.sin(direction.theta)
-  if direction.theta < 1.0e-150 || direction.theta == @math.PI {
+  if direction.theta == 0.0 || direction.theta == @math.PI {
     let mut gx = 0.0
     let mut gy = 0.0
     for l = 1; l <= self.degree; l = l + 1 {
@@ -55,19 +55,21 @@ pub fn Spectrum::gradient(
     }
     return Ok({ x: gx, y: gy, z: 0.0, })
   }
-  let q = legendre_factors(self.degree, x, s)
+  // For m>0, differentiate after factoring out sin(theta)^(m-1) near
+  // poles. The diagonal derivative is m*cos(theta)*q_mm/sin(theta).
+  // The zonal derivative has a separate common factor of sin(theta).
+  let (base, deferred) = polar_factors(s)
+  let q = legendre_factors(self.degree, x, base, divide_sin=true)
   let derivative = Array::make(self.size(), 0.0)
   for m = 0; m <= self.degree; m = m + 1 {
+    let sine = if m == 0 { 1.0 } else { s * s }
     if m > 0 {
-      let md = m.to_double()
-      let factor = -((2.0 * md + 1.0) / (2.0 * md)).sqrt()
-      derivative[index_of(m, m)] = factor *
-        (x * q[index_of(m - 1, m - 1)] + s * derivative[index_of(m - 1, m - 1)])
+      derivative[index_of(m, m)] = m.to_double() * x * q[index_of(m, m)]
     }
     if m < self.degree {
       let factor = (2.0 * m.to_double() + 3.0).sqrt()
       derivative[index_of(m + 1, m)] = factor *
-        (-s * q[index_of(m, m)] + x * derivative[index_of(m, m)])
+        (-sine * q[index_of(m, m)] + x * derivative[index_of(m, m)])
     }
     for l = m + 2; l <= self.degree; l = l + 1 {
       let ld = l.to_double()
@@ -77,26 +79,27 @@ pub fn Spectrum::gradient(
       ((ld - 1.0) * (ld - 1.0) - md * md) /
       ((2.0 * ld - 3.0) * (ld * ld - md * md))).sqrt()
       derivative[index_of(l, m)] = a *
-        (-s * q[index_of(l - 1, m)] + x * derivative[index_of(l - 1, m)]) -
+        (-sine * q[index_of(l - 1, m)] + x * derivative[index_of(l - 1, m)]) -
         b * derivative[index_of(l - 2, m)]
     }
   }
   let mut dt = 0.0
   let mut dp = 0.0
   for l = 0; l <= self.degree; l = l + 1 {
-    dt = dt + self.coefficients[index_of(l, 0)] * derivative[index_of(l, 0)]
+    dt = dt + self.coefficients[index_of(l, 0)] * s * derivative[index_of(l, 0)]
     for m = 1; m <= l; m = m + 1 {
       let angle = m.to_double() * direction.phi
       let c = @math.cos(angle)
       let sn = @math.sin(angle)
       let pos = self.coefficients[index_of(l, m)]
       let neg = self.coefficients[index_of(l, -m)]
-      dt = dt + 2.0.sqrt() * derivative[index_of(l, m)] * (pos * c + neg * sn)
-      dp = dp +
-        2.0.sqrt() *
-        (q[index_of(l, m)] / s) *
-        m.to_double() *
-        (-pos * sn + neg * c)
+      let shift = deferred * (m - 1)
+      let polar = 2.0.sqrt() * derivative[index_of(l, m)]
+      let azimuth = 2.0.sqrt() * q[index_of(l, m)] * m.to_double()
+      dt += polar_product(pos, polar * c, shift) +
+        polar_product(neg, polar * sn, shift)
+      dp += polar_product(pos, -azimuth * sn, shift) +
+        polar_product(neg, azimuth * c, shift)
     }
   }
   let cphi = @math.cos(direction.phi)

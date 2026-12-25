@@ -20,14 +20,22 @@ pub fn normalized_legendre(
 // Supplying sine directly preserves relative precision in angular derivatives near poles.
 
 ///|
-fn legendre_factors(degree : Int32, x : Double, s : Double) -> Array[Double] {
+fn legendre_factors(
+  degree : Int32,
+  x : Double,
+  s : Double,
+  divide_sin~ : Bool = false,
+) -> Array[Double] {
   let values = Array::make((degree + 1) * (degree + 1), 0.0)
   values[0] = 1.0 / (4.0 * @math.PI).sqrt()
   for m = 0; m <= degree; m = m + 1 {
     if m > 0 {
       let md = m.to_double()
+      // Omitting the first sine gives q_lm / sin(theta) for every m > 0.
+      // Do this before forming powers of sine, not after they underflow.
+      let factor = if divide_sin && m == 1 { 1.0 } else { s }
       values[index_of(m, m)] = -((2.0 * md + 1.0) / (2.0 * md)).sqrt() *
-        s *
+        factor *
         values[index_of(m - 1, m - 1)]
     }
     if m < degree {

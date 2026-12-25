@@ -4,15 +4,14 @@ pub fn Spectrum::evaluate(
   self : Spectrum,
   direction : Direction,
 ) -> Result[Double, HarmonicError] {
-  let basis = real_basis(self.degree, direction).unwrap()
+  let terms = basis_terms(self.degree, direction, fn(i) { self.coefficients[i] })
   let mut sum = 0.0
   let mut correction = 0.0
-  for i = 0; i < self.size(); i = i + 1 {
-    let term = self.coefficients[i] * basis[i] - correction
-    let next = sum + term
-    correction = next - sum - term
-    sum = next
+  for term in terms {
+    correction += sum_error(sum, term)
+    sum += term
   }
+  sum += correction
   if !finite(sum) {
     Err(InvalidInput("synthesis overflow"))
   } else {

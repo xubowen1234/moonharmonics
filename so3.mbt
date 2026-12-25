@@ -5,8 +5,7 @@ fn rotation_angle(angle : Double) -> Result[Double, HarmonicError] {
       InvalidInput("rotation angle must be finite and bounded by 1.0e12"),
     )
   }
-  let a = Direction::new(0.0, angle).unwrap().phi
-  Ok(if a > @math.PI { a - 2.0 * @math.PI } else { a })
+  Ok(signed_angle(angle))
 }
 
 ///|

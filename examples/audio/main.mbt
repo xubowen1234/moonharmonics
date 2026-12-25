@@ -40,5 +40,7 @@ fn main {
     abort("N3D convention round trip mismatch")
   }
   println("SO3 rotated directional value: \{after}")
+  let exported = interoperable.map(fn(v) { v.to_string() }).join(", ")
+  println("N3D / PhaseFree / Interleaved coefficients: [\{exported}]")
   println("orthonormal coefficients: \{rotated.to_json_string()}")
 }

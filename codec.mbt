@@ -36,7 +36,10 @@ pub fn Spectrum::from_json(value : Json) -> Result[Spectrum, HarmonicError] {
     _ => return Err(InvalidInput("unsupported coefficient convention"))
   }
   let degree = match object.get("degree") {
-    Some(Number(d, ..)) => {
+    Some(Number(d, repr~)) => {
+      if repr is Some(token) && !integral_degree_token(token, d) {
+        return Err(InvalidInput("invalid JSON degree"))
+      }
       if !finite(d) || d < 0.0 || d > MAX_DEGREE.to_double() || d.floor() != d {
         return Err(InvalidInput("invalid JSON degree"))
       }
@@ -75,7 +78,11 @@ pub fn Spectrum::from_json_string(
   if !spectrum_json_depth_ok(text) {
     return Err(InvalidInput("spectrum JSON exceeds eight nesting levels"))
   }
-  let json = @json.parse(text, reject_duplicate_keys=true) catch {
+  let json = @json.parse(
+    text,
+    reject_duplicate_keys=true,
+    preserve_number_repr=true,
+  ) catch {
     _ => return Err(InvalidInput("invalid spectrum JSON"))
   }
   Spectrum::from_json(json)
@@ -127,4 +134,47 @@ fn spectrum_json_depth_ok(text : String) -> Bool {
   }
   // Syntax/shape, unmatched braces and unterminated strings are the parser's job.
   true
+}
+
+///|
+/// A valid JSON decimal is integral iff its exponent cancels all fractional
+/// places except trailing zeroes. Checking the rounded Double alone accepts
+/// values immediately either side of an integer, including underflow to zero.
+fn integral_degree_token(token : String, value : Double) -> Bool {
+  let mut fractional = false
+  let mut digits = 0
+  let mut trailing = 0
+  let mut nonzero = false
+  let mut in_exponent = false
+  let mut sign = 1
+  let mut exponent = 0
+  for c in token.iter() {
+    if in_exponent {
+      if c == '-' {
+        sign = -1
+      } else if c != '+' && exponent <= 2_000_000 {
+        // Above the input length, additional digits cannot affect integrality.
+        exponent = exponent * 10 + (c.to_int() - '0'.to_int())
+      }
+    } else if c == 'e' || c == 'E' {
+      in_exponent = true
+    } else if c == '.' {
+      fractional = true
+    } else if c != '-' {
+      if fractional {
+        digits += 1
+      }
+      if c == '0' {
+        trailing += 1
+      } else {
+        nonzero = true
+        trailing = 0
+      }
+    }
+  }
+  if !nonzero {
+    value == 0.0
+  } else {
+    value > 0.0 && sign * exponent >= digits - trailing
+  }
 }

@@ -1,10 +1,10 @@
 ///|
 /// Driscoll-Healy equiangular samples, with 2(L+1) rings and longitudes.
 /// theta_j=pi*j/(2(L+1)); phi_k=pi*k/(L+1). The south pole is omitted.
-pub struct DriscollHealyGrid {
-  priv degree : Int32
-  priv weights : Array[Double]
-  priv n : Int32
+struct DriscollHealyGrid {
+  degree : Int32
+  weights : Array[Double]
+  n : Int32
 }
 
 ///|
@@ -106,25 +106,7 @@ pub fn DriscollHealyGrid::integrate(
   self : DriscollHealyGrid,
   values : Array[Double],
 ) -> Result[Double, HarmonicError] {
-  if values.length() != self.size() {
-    return Err(ShapeMismatch(self.size(), values.length()))
-  }
-  let mut sum = 0.0
-  let mut correction = 0.0
-  for i = 0; i < values.length(); i = i + 1 {
-    if !finite(values[i]) {
-      return Err(InvalidInput("non-finite grid value"))
-    }
-    let term = values[i] * self.weight(i).unwrap() - correction
-    let next = sum + term
-    correction = next - sum - term
-    sum = next
-  }
-  if !finite(sum) {
-    Err(InvalidInput("sphere integral overflow"))
-  } else {
-    Ok(sum)
-  }
+  integrate_rings(values, self.weights, self.longitudes())
 }
 
 ///|
@@ -133,55 +115,14 @@ pub fn DriscollHealyGrid::analyze(
   self : DriscollHealyGrid,
   values : Array[Double],
 ) -> Result[Spectrum, HarmonicError] {
-  if values.length() != self.size() {
-    return Err(ShapeMismatch(self.size(), values.length()))
-  }
-  for value in values {
-    if !finite(value) {
-      return Err(InvalidInput("non-finite analysis sample"))
-    }
-  }
-  let result = Array::make((self.degree + 1) * (self.degree + 1), 0.0)
-  let corrections = Array::make(result.length(), 0.0)
   let nphi = self.longitudes()
-  let dphi = @math.PI / self.n.to_double()
-  for ring = 0; ring < self.rings(); ring = ring + 1 {
-    let cosine = Array::make(self.degree + 1, 0.0)
-    let sine = Array::make(self.degree + 1, 0.0)
-    let cc = Array::make(self.degree + 1, 0.0)
-    let sc = Array::make(self.degree + 1, 0.0)
-    for longitude = 0; longitude < nphi; longitude = longitude + 1 {
-      let phi = dphi * longitude.to_double()
-      let v = values[ring * nphi + longitude] * dphi
-      for m = 0; m <= self.degree; m = m + 1 {
-        let a = m.to_double() * phi
-        let ct = v * @math.cos(a) - cc[m]
-        let cn = cosine[m] + ct
-        cc[m] = cn - cosine[m] - ct
-        cosine[m] = cn
-        let st = v * @math.sin(a) - sc[m]
-        let sn = sine[m] + st
-        sc[m] = sn - sine[m] - st
-        sine[m] = sn
-      }
-    }
-    let theta = @math.PI * ring.to_double() / (2 * self.n).to_double()
-    let q = normalized_legendre(self.degree, @math.cos(theta)).unwrap()
-    for l = 0; l <= self.degree; l = l + 1 {
-      for m = -l; m <= l; m = m + 1 {
-        let order = if m < 0 { -m } else { m }
-        let fourier = if m < 0 { sine[order] } else { cosine[order] }
-        let norm = if m == 0 { 1.0 } else { 2.0.sqrt() }
-        let i = index_of(l, m)
-        let term = self.weights[ring] * q[index_of(l, order)] * norm * fourier -
-          corrections[i]
-        let next = result[i] + term
-        corrections[i] = next - result[i] - term
-        result[i] = next
-      }
-    }
-  }
-  Spectrum::new(self.degree, result)
+  analyze_rings(
+    self.degree,
+    nphi,
+    self.weights,
+    fn(ring) { @math.cos(@math.PI * ring.to_double() / nphi.to_double()) },
+    values,
+  )
 }
 
 ///|

@@ -5,12 +5,10 @@ pub fn Spectrum::rotate_z(
   self : Spectrum,
   angle : Double,
 ) -> Result[Spectrum, HarmonicError] {
-  if !finite(angle) || angle.abs() > 1.0e12 {
-    return Err(
-      InvalidInput("rotation angle must be finite and bounded by 1.0e12"),
-    )
+  let reduced = match rotation_angle(angle) {
+    Ok(a) => a
+    Err(e) => return Err(e)
   }
-  let reduced = Direction::new(0.0, angle).unwrap().phi
   let values = self.values()
   for m = 1; m <= self.degree; m = m + 1 {
     let a = m.to_double() * reduced
@@ -37,12 +35,9 @@ pub fn encode_direction(
   if !finite(amplitude) {
     return Err(InvalidInput("encoding amplitude must be finite"))
   }
-  let values = match real_basis(degree, direction) {
-    Ok(v) => v
-    Err(e) => return Err(e)
+  if !valid_degree(degree) {
+    return Err(InvalidDegree(degree))
   }
-  for i = 0; i < values.length(); i = i + 1 {
-    values[i] = values[i] * amplitude
-  }
+  let values = basis_terms(degree, direction, fn(_) { amplitude })
   Spectrum::new(degree, values)
 }
