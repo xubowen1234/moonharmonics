@@ -18,6 +18,10 @@ pub fn DriscollHealyGrid::new(
   let n = degree + 1
   let weights = Array::make(2 * n, 0.0)
   for j = 0; j < 2 * n; j = j + 1 {
+    if j > n {
+      weights[j] = weights[2 * n - j]
+      continue
+    }
     let theta = @math.PI * j.to_double() / (2 * n).to_double()
     let mut sum = 0.0
     let mut correction = 0.0
@@ -67,9 +71,18 @@ pub fn DriscollHealyGrid::direction(
   }
   let ring = index / self.longitudes()
   let longitude = index % self.longitudes()
-  Direction::new(
-    @math.PI * ring.to_double() / (2 * self.n).to_double(),
-    @math.PI * longitude.to_double() / self.n.to_double(),
+  let theta = if ring == self.n {
+    @math.PI / 2.0
+  } else {
+    @math.PI * ring.to_double() / (2 * self.n).to_double()
+  }
+  Ok(
+    grid_direction(
+      theta,
+      grid_phase(ring, 4 * self.n).0,
+      longitude,
+      self.longitudes(),
+    ),
   )
 }
 
@@ -120,7 +133,7 @@ pub fn DriscollHealyGrid::analyze(
     self.degree,
     nphi,
     self.weights,
-    fn(ring) { @math.cos(@math.PI * ring.to_double() / nphi.to_double()) },
+    fn(ring) { grid_phase(ring, 2 * nphi).0 },
     values,
   )
 }
@@ -146,37 +159,7 @@ pub fn Spectrum::synthesize_dh(
   if self.degree > grid.degree {
     return Err(InvalidInput("grid band limit is below spectrum degree"))
   }
-  let result = Array::make(grid.size(), 0.0)
-  let nphi = grid.longitudes()
-  let root_two = 2.0.sqrt()
-  for ring = 0; ring < grid.rings(); ring = ring + 1 {
-    let theta = @math.PI * ring.to_double() / (2 * grid.n).to_double()
-    let q = normalized_legendre(self.degree, @math.cos(theta)).unwrap()
-    let cosine = Array::make(self.degree + 1, 0.0)
-    let sine = Array::make(self.degree + 1, 0.0)
-    for l = 0; l <= self.degree; l = l + 1 {
-      cosine[0] = cosine[0] +
-        self.coefficients[index_of(l, 0)] * q[index_of(l, 0)]
-      for m = 1; m <= l; m = m + 1 {
-        let factor = root_two * q[index_of(l, m)]
-        cosine[m] = cosine[m] + factor * self.coefficients[index_of(l, m)]
-        sine[m] = sine[m] + factor * self.coefficients[index_of(l, -m)]
-      }
-    }
-    for longitude = 0; longitude < nphi; longitude = longitude + 1 {
-      let phi = @math.PI * longitude.to_double() / grid.n.to_double()
-      let mut value = cosine[0]
-      for m = 1; m <= self.degree; m = m + 1 {
-        let angle = m.to_double() * phi
-        value = value +
-          cosine[m] * @math.cos(angle) +
-          sine[m] * @math.sin(angle)
-      }
-      if !finite(value) {
-        return Err(InvalidInput("grid synthesis overflow"))
-      }
-      result[ring * nphi + longitude] = value
-    }
-  }
-  Ok(result)
+  self.synthesize_rings(grid.rings(), grid.longitudes(), fn(ring) {
+    grid_phase(ring, 4 * grid.n).0
+  })
 }

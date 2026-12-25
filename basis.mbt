@@ -55,7 +55,7 @@ fn basis_terms(
   let mut c = 1.0
   let mut sphi = 0.0
   for m = 1; m <= degree; m = m + 1 {
-    let (next_c, next_s) = direction.next_phase(c, sphi)
+    let (next_c, next_s) = direction.next_phase(m, c, sphi)
     c = next_c
     sphi = next_s
     let cosine = root_two * c

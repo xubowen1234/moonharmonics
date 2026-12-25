@@ -35,11 +35,30 @@ pub fn Spectrum::gradient(
   self : Spectrum,
   direction : Direction,
 ) -> Result[TangentGradient, HarmonicError] {
+  // The constant term has zero derivative, irrespective of its magnitude.
+  let scale = self.synthesis_scale(1)
+  linear_parts(
+    self.coefficients,
+    scale,
+    fn(a, k) { self.gradient_part(direction, a, k) },
+    fn(a, b) { { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, } },
+  )
+}
+
+///|
+fn Spectrum::gradient_part(
+  self : Spectrum,
+  direction : Direction,
+  coeffs : Array[Double],
+  scale : Double,
+) -> Result[TangentGradient, HarmonicError] {
   let x = direction.ct
   let s = direction.st
   if s == 0.0 {
     let mut gx = 0.0
     let mut gy = 0.0
+    let mut cx = 0.0
+    let mut cy = 0.0
     for l = 1; l <= self.degree; l = l + 1 {
       let mut factor = -((2 * l + 1).to_double() *
       (l * (l + 1)).to_double() /
@@ -47,9 +66,15 @@ pub fn Spectrum::gradient(
       if x < 0.0 && l % 2 == 0 {
         factor = -factor
       }
-      gx = gx + factor * self.coefficients[index_of(l, 1)]
-      gy = gy + factor * self.coefficients[index_of(l, -1)]
+      let dx = coeffs[index_of(l, 1)] * scale * factor
+      let dy = coeffs[index_of(l, -1)] * scale * factor
+      cx += sum_error(gx, dx)
+      cy += sum_error(gy, dy)
+      gx += dx
+      gy += dy
     }
+    gx = (gx + cx) / scale
+    gy = (gy + cy) / scale
     if !finite(gx) || !finite(gy) {
       return Err(InvalidInput("polar gradient overflow"))
     }
@@ -85,30 +110,42 @@ pub fn Spectrum::gradient(
   }
   let mut dt = 0.0
   let mut dp = 0.0
-  for l = 0; l <= self.degree; l = l + 1 {
-    dt = dt + self.coefficients[index_of(l, 0)] * s * derivative[index_of(l, 0)]
+  let mut ct = 0.0
+  let mut cp = 0.0
+  for l in 1..<=self.degree {
+    let zonal = coeffs[index_of(l, 0)] * scale * s * derivative[index_of(l, 0)]
+    ct += sum_error(dt, zonal)
+    dt += zonal
     let mut c = 1.0
     let mut sn = 0.0
     for m = 1; m <= l; m = m + 1 {
-      let (next_c, next_s) = direction.next_phase(c, sn)
+      let (next_c, next_s) = direction.next_phase(m, c, sn)
       c = next_c
       sn = next_s
-      let pos = self.coefficients[index_of(l, m)]
-      let neg = self.coefficients[index_of(l, -m)]
+      let pos = coeffs[index_of(l, m)] * scale
+      let neg = coeffs[index_of(l, -m)] * scale
       let shift = deferred * (m - 1)
       let polar = 2.0.sqrt() * derivative[index_of(l, m)]
       let azimuth = 2.0.sqrt() * q[index_of(l, m)] * m.to_double()
-      dt += polar_product(pos, polar * c, shift) +
-        polar_product(neg, polar * sn, shift)
-      dp += polar_product(pos, -azimuth * sn, shift) +
-        polar_product(neg, azimuth * c, shift)
+      let t1 = polar_product(pos, polar * c, shift)
+      let t2 = polar_product(neg, polar * sn, shift)
+      let p1 = polar_product(pos, -azimuth * sn, shift)
+      let p2 = polar_product(neg, azimuth * c, shift)
+      ct += sum_error(dt, t1)
+      dt += t1
+      ct += sum_error(dt, t2)
+      dt += t2
+      cp += sum_error(dp, p1)
+      dp += p1
+      cp += sum_error(dp, p2)
+      dp += p2
     }
   }
   let cphi = direction.cp
   let sphi = direction.sp
-  let gx = x * cphi * dt - sphi * dp
-  let gy = x * sphi * dt + cphi * dp
-  let gz = -s * dt
+  let gx = (x * cphi * dt - sphi * dp + (x * cphi * ct - sphi * cp)) / scale
+  let gy = (x * sphi * dt + cphi * dp + (x * sphi * ct + cphi * cp)) / scale
+  let gz = -s * (dt + ct) / scale
   if !finite(gx) || !finite(gy) || !finite(gz) {
     Err(InvalidInput("gradient overflow"))
   } else {

@@ -4,14 +4,30 @@ pub fn Spectrum::evaluate(
   self : Spectrum,
   direction : Direction,
 ) -> Result[Double, HarmonicError] {
-  let terms = basis_terms(self.degree, direction, fn(i) { self.coefficients[i] })
+  let scale = self.synthesis_scale(0)
+  linear_parts(
+    self.coefficients,
+    scale,
+    fn(a, k) { self.evaluate_part(direction, a, k) },
+    fn(a, b) { a + b },
+  )
+}
+
+///|
+fn Spectrum::evaluate_part(
+  self : Spectrum,
+  direction : Direction,
+  coeffs : Array[Double],
+  scale : Double,
+) -> Result[Double, HarmonicError] {
+  let terms = basis_terms(self.degree, direction, fn(i) { coeffs[i] * scale })
   let mut sum = 0.0
   let mut correction = 0.0
   for term in terms {
     correction += sum_error(sum, term)
     sum += term
   }
-  sum += correction
+  sum = (sum + correction) / scale
   if !finite(sum) {
     Err(InvalidInput("synthesis overflow"))
   } else {
@@ -44,36 +60,74 @@ pub fn Spectrum::synthesize(
   if self.degree > grid.degree {
     return Err(InvalidInput("grid band limit is below spectrum degree"))
   }
-  let result = Array::make(grid.size(), 0.0)
-  let root_two = 2.0.sqrt()
-  for ring = 0; ring < grid.rings(); ring = ring + 1 {
-    let q = normalized_legendre(self.degree, grid.quadrature.nodes[ring]).unwrap()
-    let cos_amplitudes = Array::make(self.degree + 1, 0.0)
-    let sin_amplitudes = Array::make(self.degree + 1, 0.0)
-    for l = 0; l <= self.degree; l = l + 1 {
-      cos_amplitudes[0] = cos_amplitudes[0] +
-        self.coefficients[index_of(l, 0)] * q[index_of(l, 0)]
-      for m = 1; m <= l; m = m + 1 {
-        let factor = root_two * q[index_of(l, m)]
-        cos_amplitudes[m] = cos_amplitudes[m] +
-          factor * self.coefficients[index_of(l, m)]
-        sin_amplitudes[m] = sin_amplitudes[m] +
-          factor * self.coefficients[index_of(l, -m)]
+  self.synthesize_rings(grid.rings(), grid.nphi, fn(i) {
+    grid.quadrature.nodes[i]
+  })
+}
+
+///|
+/// Keep the low parts through both the latitude and longitude sums, since
+/// one large Fourier amplitude may cancel another only at the last step.
+fn Spectrum::synthesize_rings(
+  self : Spectrum,
+  rings : Int32,
+  nphi : Int32,
+  node : (Int32) -> Double,
+) -> Result[Array[Double], HarmonicError] {
+  let scale = self.synthesis_scale(0)
+  linear_parts(
+    self.coefficients,
+    scale,
+    fn(a, k) { self.synthesize_part(rings, nphi, node, a, k) },
+    merge_parts,
+  )
+}
+
+///|
+fn Spectrum::synthesize_part(
+  self : Spectrum,
+  rings : Int32,
+  nphi : Int32,
+  node : (Int32) -> Double,
+  coeffs : Array[Double],
+  scale : Double,
+) -> Result[Array[Double], HarmonicError] {
+  let result = Array::make(rings * nphi, 0.0)
+  for ring in 0..<rings {
+    let q = normalized_legendre(self.degree, node(ring)).unwrap()
+    let high = Array::make(2 * self.degree + 1, 0.0)
+    let low = Array::make(high.length(), 0.0)
+    for l in 0..<=self.degree {
+      for m in -l..<=l {
+        let order = if m < 0 { -m } else { m }
+        let norm = if m == 0 { 1.0 } else { 2.0.sqrt() }
+        let term = coeffs[index_of(l, m)] *
+          scale *
+          (norm * q[index_of(l, order)])
+        let i = self.degree + m
+        low[i] += sum_error(high[i], term)
+        high[i] += term
       }
     }
-    for longitude = 0; longitude < grid.nphi; longitude = longitude + 1 {
-      let phi = 2.0 * @math.PI * longitude.to_double() / grid.nphi.to_double()
-      let mut value = cos_amplitudes[0]
-      for m = 1; m <= self.degree; m = m + 1 {
-        let angle = m.to_double() * phi
-        value = value +
-          cos_amplitudes[m] * @math.cos(angle) +
-          sin_amplitudes[m] * @math.sin(angle)
+    for j in 0..<nphi {
+      let mut value = high[self.degree]
+      let mut correction = low[self.degree]
+      for m in 1..<=self.degree {
+        let (c, s) = grid_phase(m * j, nphi)
+        let pos = self.degree + m
+        let neg = self.degree - m
+        let cosine = high[pos] * c
+        let sine = high[neg] * s
+        correction += sum_error(value, cosine) + low[pos] * c
+        value += cosine
+        correction += sum_error(value, sine) + low[neg] * s
+        value += sine
       }
+      value = (value + correction) / scale
       if !finite(value) {
         return Err(InvalidInput("grid synthesis overflow"))
       }
-      result[ring * grid.nphi + longitude] = value
+      result[ring * nphi + j] = value
     }
   }
   Ok(result)

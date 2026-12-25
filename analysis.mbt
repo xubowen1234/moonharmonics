@@ -29,6 +29,25 @@ fn analyze_rings(
     Ok(s) => s
     Err(e) => return Err(e)
   }
+  linear_parts(
+    values,
+    scale,
+    fn(v, k) { analyze_part(degree, nphi, weights, node, v, k) },
+    fn(a, b) {
+      { degree, coefficients: merge_parts(a.coefficients, b.coefficients), }
+    },
+  )
+}
+
+///|
+fn analyze_part(
+  degree : Int32,
+  nphi : Int32,
+  weights : Array[Double],
+  node : (Int32) -> Double,
+  samples : Array[Double],
+  scale : Double,
+) -> Result[Spectrum, HarmonicError] {
   let result = Array::make((degree + 1) * (degree + 1), 0.0)
   let corrections = Array::make(result.length(), 0.0)
   let dphi = 2.0 * @math.PI / nphi.to_double()
@@ -41,14 +60,13 @@ fn analyze_rings(
     let cc = Array::make(degree + 1, 0.0)
     let sc = Array::make(degree + 1, 0.0)
     for longitude = 0; longitude < nphi; longitude = longitude + 1 {
-      let phi = dphi * longitude.to_double()
-      let v = values[ring * nphi + longitude] * scale * dphi
+      let v = samples[ring * nphi + longitude] * scale * dphi
       for m = 0; m <= degree; m = m + 1 {
-        let a = m.to_double() * phi
-        let ct = v * @math.cos(a)
+        let (c, s) = grid_phase(m * longitude, nphi)
+        let ct = v * c
         cc[m] += sum_error(cosine[m], ct)
         cosine[m] += ct
-        let st = v * @math.sin(a)
+        let st = v * s
         sc[m] += sum_error(sine[m], st)
         sine[m] += st
       }

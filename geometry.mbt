@@ -8,6 +8,9 @@ struct Direction {
   ct : Double
   cp : Double
   sp : Double
+  // A nonzero denominator records the exact longitude of a tensor sample.
+  grid_index : Int32
+  grid_count : Int32
 }
 
 ///|
@@ -31,9 +34,17 @@ pub fn Direction::new(
   // Keep a small negative longitude signed for trigonometry. Adding 2*pi
   // here can round an entire nonzero direction offset out of existence.
   let reduced = if phi.abs() < period { phi } else { signed_angle(phi) }
+  let (grid_index, grid_count) = binary_longitude(reduced)
+  let (cp, sp) = if grid_count == 0 {
+    (@math.cos(reduced), @math.sin(reduced))
+  } else {
+    grid_phase(grid_index, grid_count)
+  }
   Ok({
     theta,
     phi: reduced,
+    grid_index,
+    grid_count,
     st: if theta == @math.PI {
       0.0
     } else {
@@ -44,16 +55,8 @@ pub fn Direction::new(
     } else {
       @math.cos(theta)
     },
-    cp: if reduced.abs() == @math.PI / 2.0 || reduced.abs() == 1.5 * @math.PI {
-      0.0
-    } else {
-      @math.cos(reduced)
-    },
-    sp: if reduced.abs() == @math.PI {
-      0.0
-    } else {
-      @math.sin(reduced)
-    },
+    cp,
+    sp,
   })
 }
 
@@ -108,6 +111,8 @@ pub fn Direction::from_cartesian(
   Ok({
     theta: @math.atan2(transverse, c),
     phi: @math.atan2(sp, cp),
+    grid_index: 0,
+    grid_count: 0,
     st: transverse / norm,
     ct: c / norm,
     cp,
@@ -133,9 +138,14 @@ pub fn Direction::distance(self : Direction, other : Direction) -> Double {
 fn signed_angle(angle : Double) -> Double {
   if angle.abs() <= @math.PI {
     angle
-  } else if angle.abs() == 2.0 * @math.PI {
-    0.0
   } else {
+    if angle.abs() <= 2.0 * @math.PI {
+      let (k, n) = binary_longitude(angle)
+      if n != 0 {
+        let signed = if k > n / 2 { k - n } else { k }
+        return signed.to_double() * (@math.PI / 128.0)
+      }
+    }
     @math.atan2(@math.sin(angle), @math.cos(angle))
   }
 }
@@ -144,8 +154,75 @@ fn signed_angle(angle : Double) -> Double {
 /// Advance exp(i*m*phi) without rounding a small Cartesian offset away.
 fn Direction::next_phase(
   self : Direction,
+  order : Int32,
   c : Double,
   s : Double,
 ) -> (Double, Double) {
+  if self.grid_count != 0 {
+    return grid_phase(order * self.grid_index, self.grid_count)
+  }
   (self.cp * c - self.sp * s, self.sp * c + self.cp * s)
+}
+
+///|
+/// Exact signed permutation, including negative turns. No angle tolerance.
+fn quarter_turn(k : Int32, c : Double, s : Double) -> (Double, Double) {
+  match (k % 4 + 4) % 4 {
+    0 => (c, s)
+    1 => (-s, c)
+    2 => (-c, -s)
+    _ => (s, -c)
+  }
+}
+
+///|
+/// Reduce the rational phase to the nearest quadrant *before* using floats.
+/// Opposite meridians therefore use identical magnitudes and opposite signs.
+fn grid_phase(index : Int32, count : Int32) -> (Double, Double) {
+  let k = (4 * index + count / 2) / count
+  let offset = 4 * index - k * count
+  if offset == 0 {
+    return quarter_turn(k, 1.0, 0.0)
+  }
+  let a = @math.PI / 2.0 * offset.to_double() / count.to_double()
+  let c = @math.cos(a)
+  let s = if -2 * offset == count { -c } else { @math.sin(a) }
+  quarter_turn(k, c, s)
+}
+
+///|
+fn grid_direction(
+  theta : Double,
+  x : Double,
+  index : Int32,
+  count : Int32,
+) -> Direction {
+  let (cp, sp) = grid_phase(index, count)
+  let phi = if 4 * index % count == 0 {
+    (4 * index / count).to_double() * (@math.PI / 2.0)
+  } else {
+    2.0 * @math.PI * index.to_double() / count.to_double()
+  }
+  {
+    theta,
+    phi,
+    ct: x,
+    st: ((1.0 - x) * (1.0 + x)).sqrt(),
+    cp,
+    sp,
+    grid_index: index,
+    grid_count: count,
+  }
+}
+
+///|
+/// For |angle| <= 2*pi, recover exact binary subdivisions of a turn.
+/// 256 = 4 * maximum order. Never round a nearby angle onto a node.
+fn binary_longitude(angle : Double) -> (Int32, Int32) {
+  let unit = @math.PI / 128.0
+  let k = (angle.abs() / unit + 0.5).to_int()
+  if angle.abs() != k.to_double() * unit {
+    return (0, 0)
+  }
+  (if angle < 0.0 { 256 - k } else { k }, 256)
 }

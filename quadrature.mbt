@@ -47,6 +47,10 @@ pub fn gauss_legendre(count : Int32) -> Result[Quadrature, HarmonicError] {
     if !converged {
       return Err(InvalidInput("Gauss-Legendre root did not converge"))
     }
+    // The unpaired root of an odd Legendre polynomial is exactly zero.
+    if i == count - 1 - i {
+      z = 0.0
+    }
     let (pn, previous) = legendre_pair(count, z)
     let derivative = nd * (z * pn - previous) / (z * z - 1.0)
     let weight = 2.0 / ((1.0 - z * z) * derivative * derivative)
@@ -80,23 +84,35 @@ pub fn Quadrature::integrate(
   self : Quadrature,
   values : Array[Double],
 ) -> Result[Double, HarmonicError] {
-  if values.length() != self.size() {
-    return Err(ShapeMismatch(self.size(), values.length()))
+  let scale = match grid_scale(values, self.weights, 1) {
+    Ok(s) => s
+    Err(e) => return Err(e)
   }
+  linear_parts(values, scale, fn(v, k) { self.quadrature_part(v, k) }, fn(
+    a,
+    b,
+  ) {
+    a + b
+  })
+}
+
+///|
+fn Quadrature::quadrature_part(
+  self : Quadrature,
+  samples : Array[Double],
+  scale : Double,
+) -> Result[Double, HarmonicError] {
   let mut sum = 0.0
   let mut correction = 0.0
-  for i = 0; i < values.length(); i = i + 1 {
-    if !finite(values[i]) {
-      return Err(InvalidInput("non-finite quadrature sample"))
-    }
-    let term = values[i] * self.weights[i] - correction
-    let next = sum + term
-    correction = next - sum - term
-    sum = next
+  for i in 0..<samples.length() {
+    let term = samples[i] * scale * self.weights[i]
+    correction += sum_error(sum, term)
+    sum += term
   }
-  if !finite(sum) {
-    Err(InvalidInput("quadrature overflow"))
+  let result = (sum + correction) / scale
+  if finite(result) {
+    Ok(result)
   } else {
-    Ok(sum)
+    Err(InvalidInput("quadrature overflow"))
   }
 }

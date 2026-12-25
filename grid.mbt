@@ -67,10 +67,7 @@ pub fn SphereGrid::direction(
     return Err(InvalidInput("grid index out of range"))
   }
   let x = self.quadrature.nodes[index / self.nphi]
-  Direction::new(
-    @math.acos(x),
-    2.0 * @math.PI * (index % self.nphi).to_double() / self.nphi.to_double(),
-  )
+  Ok(grid_direction(@math.acos(x), x, index % self.nphi, self.nphi))
 }
 
 ///|
@@ -136,15 +133,7 @@ fn grid_scale(
       peak = @cmp.maximum(peak, values[i].abs())
     }
   }
-  Ok(
-    if peak > 1.0e300 {
-      0x1.0p-16
-    } else if peak < 1.0e-280 {
-      0x1.0p128
-    } else {
-      1.0
-    },
-  )
+  Ok(accumulation_scale(peak))
 }
 
 ///|
@@ -157,6 +146,21 @@ fn integrate_rings(
     Ok(s) => s
     Err(e) => return Err(e)
   }
+  linear_parts(
+    values,
+    scale,
+    fn(v, k) { integrate_part(v, weights, nphi, k) },
+    fn(a, b) { a + b },
+  )
+}
+
+///|
+fn integrate_part(
+  samples : Array[Double],
+  weights : Array[Double],
+  nphi : Int32,
+  scale : Double,
+) -> Result[Double, HarmonicError] {
   let mut sum = 0.0
   let mut correction = 0.0
   for ring in 0..<weights.length() {
@@ -165,7 +169,7 @@ fn integrate_rings(
     }
     let weight = weights[ring] * 2.0 * @math.PI / nphi.to_double()
     for j in 0..<nphi {
-      let term = values[ring * nphi + j] * scale * weight
+      let term = samples[ring * nphi + j] * scale * weight
       correction += sum_error(sum, term)
       sum += term
     }
