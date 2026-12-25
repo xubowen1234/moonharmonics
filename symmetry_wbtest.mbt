@@ -151,3 +151,118 @@ test "a huge vanishing mode or cancelling pair must not erase a tiny signal" {
     .components()
   assert_eq(gy / u, -2.0)
 }
+
+///|
+test "inner products scale each magnitude before pointwise multiplication" {
+  let u = 0x1.0p-1074
+  let g = SphereGrid::oversampled(0, 3, 1).unwrap()
+  for x in [1.0, 1.0e154, 1.0e308] {
+    let a = [x, u, -x]
+    let b = [x, 0.5, x]
+    // 2*pi*(8/9)*(u/2) rounds to 3u, independently of the odd part.
+    assert_eq(g.inner_product(a, b).unwrap() / u, 3.0)
+    assert_eq(g.inner_product(b, a).unwrap() / u, 3.0)
+    assert_eq(
+      g.inner_product([x, 1.0, -x], b).unwrap(),
+      g.weight(1).unwrap() / 2.0,
+    )
+  }
+  let sparse = SphereGrid::oversampled(0, 1, 64).unwrap()
+  let v = Array::make(64, 0.0)
+  v[0] = 1.0e308
+  close(
+    sparse.inner_product(v, Array::make(64, 4.0)).unwrap() / v[0],
+    @math.PI / 4.0,
+    1.0e-15,
+  )
+  assert_true(
+    rejected(g.inner_product([1.0e308, 0.0, 0.0], [1.0e308, 0.0, 0.0])),
+  )
+}
+
+///|
+test "kernel projection preserves cancellation, exponent range and callback order" {
+  let mut calls = 0
+  let k = ZonalKernel::project(0, 3, fn(x) {
+    calls += 1
+    if x == 0.0 {
+      1.0
+    } else if x < 0.0 {
+      1.0e308
+    } else {
+      -1.0e308
+    }
+  }).unwrap()
+  assert_eq(calls, 3)
+  close(k.gains()[0], 16.0 * @math.PI / 9.0, 1.0e-14)
+  let u = 0x1.0p-1074
+  let c = ZonalKernel::project(4, 128, fn(_) { u }).unwrap().gains()
+  assert_eq(c[0] / u, 13.0)
+  assert_eq(c[1], 0.0)
+  assert_eq(c[4], 0.0)
+  let mixed = ZonalKernel::project(0, 3, fn(x) {
+    if x == 0.0 {
+      u
+    } else {
+      1.0e308 * x
+    }
+  }).unwrap()
+  assert_eq(mixed.gains()[0] / u, 6.0)
+  assert_true(rejected(ZonalKernel::project(0, 3, fn(_) { 1.0e308 })))
+}
+
+///|
+test "Poisson divides by the exact integer eigenvalue at subnormal ties" {
+  let u = 0x1.0p-1074
+  for l in 1..<65 {
+    let lambda = (l * (l + 1)).to_double()
+    let v = Spectrum::zeros(l)
+      .unwrap()
+      .with_coefficient(l, 0, 1.5 * lambda * u)
+      .unwrap()
+    assert_eq(v.poisson(0.0).unwrap().coefficient(l, 0).unwrap() / u, -2.0)
+  }
+}
+
+///|
+test "screened solve avoids a rounded intermediate before final division" {
+  let u = 0x1.0p-1074
+  let s = Spectrum::new(1, [u, 4.0 * u, 1.0e308, -4.0 * u]).unwrap()
+  let v = s.screened_poisson(3.0).unwrap().values()
+  assert_eq(v[0], u)
+  assert_eq(v[1] / u, 1.0)
+  assert_eq(v[3] / u, -1.0)
+  assert_eq(s.screened_poisson(1.0e308).unwrap().values()[2], 0.5)
+}
+
+///|
+test "fit retains the tiny group mean between opposite huge observations" {
+  let u = 0x1.0p-1074
+  for l in [0, 1, 2] {
+    let g = SphereGrid::new(l).unwrap()
+    let ds = Array::makei(g.size() * 4, fn(i) { g.direction(i / 4).unwrap() })
+    for a in [1.0e150, 1.0e308] {
+      for sign in [-1.0, 1.0] {
+        let ys = Array::makei(ds.length(), fn(i) {
+          match i % 4 {
+            0 => a
+            1 => sign * u
+            2 => -a
+            _ => 1.0e308
+          }
+        })
+        let ws = Array::makei(ds.length(), fn(i) {
+          if i % 4 == 3 {
+            0.0
+          } else {
+            1.0
+          }
+        })
+        let f = fit_weighted(l, ds, ys, ws).unwrap()
+        // Each group has mean +/- u/3. Round only after multiplying by sqrt(4*pi).
+        assert_eq(f.spectrum().values()[0] / u, sign)
+        close(f.weighted_rms() / a, (2.0 / 3.0).sqrt(), 1.0e-14)
+      }
+    }
+  }
+}

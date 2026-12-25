@@ -58,17 +58,41 @@ pub fn ZonalKernel::project(
     Ok(q) => q
     Err(e) => return Err(e)
   }
-  let gains = Array::make(degree + 1, 0.0)
-  for i = 0; i < q.size(); i = i + 1 {
-    let x = q.nodes[i]
-    let v = kernel(x)
+  // Sample exactly once, even when large and tiny inputs need separate sums.
+  let samples = Array::make(nodes, 0.0)
+  let mut peak = 0.0
+  for i in 0..<nodes {
+    let v = kernel(q.nodes[i])
     if !finite(v) {
       return Err(InvalidInput("non-finite kernel callback"))
     }
-    for l = 0; l <= degree; l = l + 1 {
-      let (p, _) = legendre_pair(l, x)
-      gains[l] = gains[l] + 2.0 * @math.PI * q.weights[i] * v * p
-    }
+    samples[i] = v
+    peak = @cmp.maximum(peak, v.abs())
+  }
+  let gains = match
+    linear_parts(
+      samples,
+      accumulation_scale(peak),
+      fn(v, k) {
+        let result = Array::make(degree + 1, 0.0)
+        let terms = Array::make(nodes, 0.0)
+        for l in 0..<(degree + 1) {
+          for i in 0..<nodes {
+            let (p, _) = legendre_pair(l, q.nodes[i])
+            terms[i] = v[i] * k * p
+          }
+          // Same solid angle measure and compensated summation as a one-column grid.
+          result[l] = match integrate_part(terms, q.weights, 1, 1.0) {
+            Ok(value) => value / k
+            Err(e) => return Err(e)
+          }
+        }
+        Ok(result)
+      },
+      merge_parts,
+    ) {
+    Ok(g) => g
+    Err(e) => return Err(e)
   }
   ZonalKernel::new(gains)
 }

@@ -21,11 +21,16 @@ pub fn Spectrum::poisson(
   if self.coefficients[0].abs() > mean_tolerance {
     return Err(InvalidInput("Poisson source must have zero mean"))
   }
-  let gains = Array::make(self.degree + 1, 0.0)
+  let values = self.values()
+  values[0] = 0.0
   for l = 1; l <= self.degree; l = l + 1 {
-    gains[l] = -1.0 / (l * (l + 1)).to_double()
+    // A rounded reciprocal can move a subnormal tie to the wrong side.
+    let lambda = (l * (l + 1)).to_double()
+    for i in (l * l)..<((l + 1) * (l + 1)) {
+      values[i] = -values[i] / lambda
+    }
   }
-  self.filter_bands(gains)
+  Spectrum::new(self.degree, values)
 }
 
 ///|
@@ -39,18 +44,16 @@ pub fn Spectrum::screened_poisson(
   }
   let values = self.values()
   for l = 1; l <= self.degree; l = l + 1 {
-    // Divide numerator and denominator by large times. Neither t*lambda
-    // nor a subnormal reciprocal gain needs to be formed.
     let lambda = (l * (l + 1)).to_double()
-    let divisor = if time > 1.0 {
-      lambda + 1.0 / time
-    } else {
-      1.0 + time * lambda
-    }
-    for m = -l; m <= l; m = m + 1 {
-      let i = index_of(l, m)
-      let numerator = if time > 1.0 { values[i] / time } else { values[i] }
-      values[i] = numerator / divisor
+    let divisor = 1.0 + time * lambda
+    for i in (l * l)..<((l + 1) * (l + 1)) {
+      // Divide once whenever possible. Only for an overflowing denominator
+      // is the unit term negligible and the factored path necessary.
+      values[i] = if finite(divisor) {
+        values[i] / divisor
+      } else {
+        values[i] / lambda / time
+      }
     }
   }
   Spectrum::new(self.degree, values)

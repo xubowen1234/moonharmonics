@@ -36,26 +36,17 @@ fn group_offset(
   values : Array[Double],
   weights : Array[Double],
   anchor : Double,
-) -> Double {
-  let mut peak = 0.0
+) -> (Double, Double) {
   let mut max_weight = 0.0
   for i in indices {
     max_weight = @cmp.maximum(max_weight, weights[i])
   }
-  // Choose headroom from the weighted data. A huge observation with
-  // tiny weight need not force the other terms into the subnormal range.
+  // Reserve 12 bits for up to 4096 rows. Collect tiny products separately:
+  // large opposite observations may cancel *within* a group. Return the
+  // mean and its binary scale to defer rounding until after the solve.
   let root_weight = max_weight.sqrt()
-  for i in indices {
-    let w = weights[i].sqrt() / root_weight
-    peak = @cmp.maximum(peak, (values[i] - anchor).abs() * w)
-  }
-  let scale = if peak > 1.0e304 {
-    0x1.0p-12
-  } else if peak < 1.0e-280 {
-    0x1.0p128
-  } else {
-    1.0
-  }
+  let mut tiny = 0.0
+  let mut tiny_error = 0.0
   let mut sum = 0.0
   let mut correction = 0.0
   let mut total = 0.0
@@ -63,18 +54,38 @@ fn group_offset(
   for i in indices {
     let weight = weights[i] / max_weight
     let centered = values[i] - anchor
-    let term = if weight < 2.2250738585072014e-308 {
-      let w = weights[i].sqrt() / root_weight
-      centered * w * (scale * w)
+    let subnormal_weight = weight < 2.2250738585072014e-308
+    let w = if subnormal_weight { weights[i].sqrt() / root_weight } else { 1.0 }
+    let product = if subnormal_weight {
+      centered * w * w
     } else {
-      centered * (weight * scale)
+      centered * weight
     }
-    correction += sum_error(sum, term)
-    sum += term
+    if product.abs() < 0x1.0p-512 {
+      let boosted = if !subnormal_weight {
+        centered * (weight * 0x1.0p512)
+      } else if centered.abs() <= 1.0 {
+        centered * 0x1.0p512 * w * w
+      } else {
+        centered * w * (w * 0x1.0p512)
+      }
+      tiny_error += sum_error(tiny, boosted)
+      tiny += boosted
+    } else {
+      let term = product * 0x1.0p-12
+      correction += sum_error(sum, term)
+      sum += term
+    }
     low += sum_error(total, weight)
     total += weight
   }
-  (sum + correction) / (total + low) / scale
+  let main = sum + correction
+  let extra = tiny + tiny_error
+  if anchor == 0.0 && main.abs() < 0x1.0p-256 && (main != 0.0 || extra != 0.0) {
+    ((main * 0x1.0p524 + extra) / (total + low), 0x1.0p512)
+  } else {
+    ((main + extra * 0x1.0p-524) / (total + low) * 0x1.0p12, 1.0)
+  }
 }
 
 ///|
@@ -194,9 +205,10 @@ pub fn fit_weighted(
   }
   let rows = active_rows
   if degree == 0 {
-    let offset = group_offset(active_indices, values, weights, anchor)
-    let mean = anchor + offset
-    let spectrum = match Spectrum::new(0, [mean * (4.0 * @math.PI).sqrt()]) {
+    let (offset, k) = group_offset(active_indices, values, weights, anchor)
+    let mean = anchor * k + offset
+    let spectrum = match
+      Spectrum::new(0, [mean * (4.0 * @math.PI).sqrt() / k]) {
       Ok(result) => result
       Err(error) => return Err(error)
     }
@@ -208,7 +220,7 @@ pub fn fit_weighted(
       active_indices,
       row_weights,
       anchor,
-      Some(offset),
+      Some(offset / k),
       data_scale,
     )
   }
@@ -230,19 +242,33 @@ pub fn fit_weighted(
       None => groups[key] = [i]
     }
   }
+  let scales = Array::make(directions.length(), 1.0)
+  let mut rhs_scale = 1.0
+  let mut large_offset = false
   for _, indices in groups {
-    let offset = if indices.length() == 1 {
-      values[indices[0]] - anchor
+    let (offset, k) = if indices.length() == 1 {
+      (values[indices[0]] - anchor, 1.0)
     } else {
       group_offset(indices, values, weights, anchor)
     }
+    rhs_scale = @cmp.maximum(rhs_scale, k)
+    if k == 1.0 && offset.abs() >= 0x1.0p400 {
+      large_offset = true
+    }
     for i in indices {
       offsets[i] = offset
+      scales[i] = k
     }
+  }
+  // A common RHS scale preserves relative weights and the original rank
+  // criterion. As with data_scale, leave headroom for QR amplification.
+  if large_offset {
+    rhs_scale = 1.0
   }
   let mut value_scale = 0.0
   for i in 0..<rows {
-    let weighted = offsets[active_indices[i]] * row_weights[i]
+    let j = active_indices[i]
+    let weighted = offsets[j] * (rhs_scale / scales[j]) * row_weights[i]
     rhs.push(weighted)
     value_scale = @cmp.maximum(value_scale, weighted.abs())
   }
@@ -364,7 +390,7 @@ pub fn fit_weighted(
   }
   let coefficients = Array::make(cols, 0.0)
   for j = 0; j < cols; j = j + 1 {
-    coefficients[permutation[j]] = solution[j] * value_scale
+    coefficients[permutation[j]] = solution[j] * value_scale / rhs_scale
   }
   let spectrum = match Spectrum::new(degree, coefficients) {
     Ok(s) => s

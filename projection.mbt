@@ -179,33 +179,54 @@ pub fn SphereGrid::inner_product(
   if b.length() != self.size() {
     return Err(ShapeMismatch(self.size(), b.length()))
   }
-  let products = Array::make(self.size(), 0.0)
-  let mut peak = 0.0
-  for i in 0..<products.length() {
-    if !finite(a[i]) || !finite(b[i]) {
-      return Err(InvalidInput("non-finite inner product sample"))
+  // One exponent cannot cover every product of two finite Doubles. Accumulate
+  // three ranges separately, scaling the factors *before* rounding a product.
+  // Even the largest boosted or reduced terms leave room for the 4*pi measure.
+  let mut sum = 0.0
+  let mut tail = 0.0
+  let mut tiny = 0.0
+  let mut tiny_tail = 0.0
+  let mut large = 0.0
+  let mut large_tail = 0.0
+  for ring in 0..<self.rings() {
+    let weight = self.quadrature.weights[ring] *
+      2.0 *
+      @math.PI /
+      self.nphi.to_double()
+    for j in 0..<self.nphi {
+      let i = ring * self.nphi + j
+      let x = a[i]
+      let y = b[i]
+      if !finite(x) || !finite(y) {
+        return Err(InvalidInput("non-finite inner product sample"))
+      }
+      if x == 0.0 || y == 0.0 {
+        continue
+      }
+      let product = x * y
+      if product.abs() < 1.0e-280 {
+        let boosted = if x.abs() < y.abs() {
+          x * 0x1.0p128 * y
+        } else {
+          y * 0x1.0p128 * x
+        }
+        let term = boosted * weight
+        tiny_tail += sum_error(tiny, term)
+        tiny += term
+      } else if product.abs() > 1.0e240 {
+        let term = x * 0x1.0p-520 * (y * 0x1.0p-520) * weight
+        large_tail += sum_error(large, term)
+        large += term
+      } else {
+        let term = product * weight
+        tail += sum_error(sum, term)
+        sum += term
+      }
     }
-    products[i] = a[i] * b[i]
-    peak = @cmp.maximum(peak, products[i].abs())
   }
-  // If even the largest product is tiny, scale a factor *before* multiplying.
-  // Conversely a sparse very large product may fit after quadrature weighting.
-  if peak >= 1.0e-280 && finite(peak) {
-    return self.integrate(products)
-  }
-  let scale = if finite(peak) { 0x1.0p128 } else { 0x1.0p-64 }
-  for i in 0..<products.length() {
-    let smaller = a[i].abs() <= b[i].abs()
-    products[i] = if smaller == (scale > 1.0) {
-      a[i] * scale * b[i]
-    } else {
-      b[i] * scale * a[i]
-    }
-  }
-  let result = match self.integrate(products) {
-    Ok(integral) => integral / scale
-    Err(e) => return Err(e)
-  }
+  let result = (large + large_tail) * 0x1.0p520 * 0x1.0p520 +
+    (sum + tail) +
+    (tiny + tiny_tail) * 0x1.0p-128
   if finite(result) {
     Ok(result)
   } else {
