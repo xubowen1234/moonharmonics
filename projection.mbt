@@ -63,13 +63,22 @@ pub fn ProjectionAccumulator::push(
   }
   let scale = if finite(product) { 1.0 } else { 4.0 }
   let amplitude = if scale == 1.0 { product } else { value / scale * weight }
-  let factors = basis_terms(self.degree, direction, fn(_) { amplitude })
+  // Even with an ordinary sample weight, individual harmonics can be
+  // below the representable range until many samples are combined.
+  let tails = Array::make(self.sums.length(), 0.0)
+  let factors = basis_terms(
+    self.degree,
+    direction,
+    fn(_) { amplitude },
+    tiny=Some(tails),
+  )
   if scale != 1.0 {
     for i in 0..<factors.length() {
       factors[i] *= scale
+      tails[i] *= scale
     }
   }
-  self.accumulate(factors, weight, 1, None)
+  self.accumulate(factors, weight, 1, None, tails=Some(tails))
 }
 
 ///|
@@ -82,6 +91,7 @@ fn ProjectionAccumulator::accumulate(
   count : Int32,
   partial : ProjectionAccumulator?,
   tiny~ : Bool = false,
+  tails~ : Array[Double]? = None,
 ) -> Result[Unit, HarmonicError] {
   let target = if tiny { self.tiny_sums } else { self.sums }
   let tail = if tiny { self.tiny_corrections } else { self.corrections }
@@ -107,9 +117,15 @@ fn ProjectionAccumulator::accumulate(
   for i in 0..<terms.length() {
     target[i] = sums[i]
     tail[i] = corrections[i]
+    if tails is Some(low_terms) {
+      let term = low_terms[i]
+      self.tiny_corrections[i] += sum_error(self.tiny_sums[i], term)
+      self.tiny_sums[i] += term
+    }
     if partial is Some(other) {
       // A boosted amplitude is at most one and |Y_lm| < 4 for l <= 64.
-      // Even at the sample limit the tiny bucket cannot overflow.
+      // A separately boosted mode has magnitude <= 4 too. Even at
+      // the sample limit the tiny bucket cannot overflow.
       let term = other.tiny_sums[i]
       let extra = other.tiny_corrections[i]
       self.tiny_corrections[i] += sum_error(self.tiny_sums[i], term) + extra

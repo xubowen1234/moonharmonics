@@ -158,29 +158,19 @@ pub fn fit_weighted(
   // coefficient, and rounding the prediction changes the residual too.
   // Keep a common binary scale through centering, QR and RMS. Leave
   // room for QR amplification and never scale an inactive observation.
-  let data_scale = if largest < 0x1.0p400 &&
+  let mut data_scale = if largest < 0x1.0p400 &&
     (smallest < 0x1.0p-512 || min_weight / max_weight < 0x1.0p-512) {
     0x1.0p512
   } else {
     1.0
   }
-  let values = if data_scale == 1.0 {
-    values
-  } else {
-    Array::makei(rows, fn(i) {
-      if weights[i] == 0.0 {
-        0.0
-      } else {
-        values[i] * data_scale
-      }
-    })
-  }
+  let sqrt_max_weight = max_weight.sqrt()
+  let mut halve = false
   anchor *= data_scale
   let matrix : Array[Array[Double]] = []
   let rhs : Array[Double] = []
   let active_indices : Array[Int32] = []
   let row_weights : Array[Double] = []
-  let sqrt_max_weight = max_weight.sqrt()
   for i = 0; i < rows; i = i + 1 {
     if weights[i] == 0.0 {
       continue
@@ -194,14 +184,38 @@ pub fn fit_weighted(
       }
       matrix.push(row)
     }
-    // Center only clustered data. Test the weighted displacement, so an
-    // insignificant outlier cannot spoil the precision of the dominant rows.
-    let delta = values[i] - anchor
-    if !finite(delta) || delta.abs() * w > anchor.abs() * 0.5 {
+    // Center clustered observations only. An insignificant outlier may
+    // have a finite weighted displacement even when the raw difference
+    // exceeds Double.max. Test it at half scale instead of losing the
+    // anchor and measuring roundoff from the dominant DC component.
+    let delta = values[i] * data_scale - anchor
+    if !finite(delta) {
+      halve = true
+      if (0.5 * values[i] - 0.5 * anchor).abs() * w > anchor.abs() * 0.25 {
+        anchor = 0.0
+      }
+    } else if delta.abs() * w > anchor.abs() * 0.5 {
       anchor = 0.0
     }
     active_indices.push(i)
     row_weights.push(w)
+  }
+  // Apply the common scale only when centering survived every row.
+  // The tiny-data boost above cannot overflow a difference.
+  if halve && anchor != 0.0 {
+    anchor *= 0.5
+    data_scale = 0.5
+  }
+  let values = if data_scale == 1.0 {
+    values
+  } else {
+    Array::makei(rows, fn(i) {
+      if weights[i] == 0.0 {
+        0.0
+      } else {
+        values[i] * data_scale
+      }
+    })
   }
   let rows = active_rows
   if degree == 0 {
@@ -218,7 +232,8 @@ pub fn fit_weighted(
       directions,
       values,
       active_indices,
-      row_weights,
+      weights,
+      sqrt_max_weight,
       anchor,
       Some(offset / k),
       data_scale,
@@ -228,14 +243,17 @@ pub fn fit_weighted(
   // scatter is constant in the objective, but large opposite observations
   // can swamp the signal if transformed separately by Householder steps.
   // Keep the original matrix, weights, pivot test and residual observations.
-  let groups : Map[(Double, Double, Double, Double), Array[Int32]] = Map([])
+  let groups : Map[
+    ((Double, Double, Double, Double), (Int32, Int32, Int32, Int32)),
+    Array[Int32],
+  ] = Map([])
   let offsets = Array::make(directions.length(), 0.0)
   for i in active_indices {
     let d = directions[i]
     let key = if d.st == 0.0 {
-      (0.0, d.ct, 1.0, 0.0)
+      ((0.0, d.ct, 1.0, 0.0), (0, 0, 0, 0))
     } else {
-      (d.st, d.ct, d.cp, d.sp)
+      ((d.st, d.ct, d.cp, d.sp), (d.st_exp, d.ct_exp, d.cp_exp, d.sp_exp))
     }
     match groups.get(key) {
       Some(indices) => indices.push(i)
@@ -402,7 +420,8 @@ pub fn fit_weighted(
     directions,
     values,
     active_indices,
-    row_weights,
+    weights,
+    sqrt_max_weight,
     anchor,
     None,
     data_scale,
@@ -416,7 +435,8 @@ fn finish_fit(
   directions : Array[Direction],
   values : Array[Double],
   active_indices : Array[Int32],
-  row_weights : Array[Double],
+  weights : Array[Double],
+  sqrt_max_weight : Double,
   anchor : Double,
   constant : Double?,
   data_scale : Double,
@@ -438,7 +458,16 @@ fn finish_fit(
           Err(error) => return Err(error)
         }
     }
-    let w = row_weights[i]
+    // A normalized square root can be smaller than the normal range.
+    // Boost its numerator *before* division and carry the inverse scale
+    // on the residual. The true squared weight then rounds to zero.
+    let root = weights[original].sqrt()
+    let w = root / sqrt_max_weight
+    let (multiplier, scale) = if w < 0x1.0p-1022 {
+      (root * 0x1.0p64 / sqrt_max_weight, 0x1.0p-64)
+    } else {
+      (w, 1.0)
+    }
     let difference = prediction - observation
     // A difference can overflow even though the weighted RMS is finite.
     let (raw, factor) = if finite(difference) {
@@ -451,7 +480,7 @@ fn finish_fit(
       residual_scale /= boost
       boost = 1.0
     }
-    let magnitude = raw * (w * boost)
+    let magnitude = raw * scale * (multiplier * boost)
     if magnitude > 0.0 {
       if magnitude > residual_scale {
         let ratio = residual_scale / magnitude
@@ -468,7 +497,7 @@ fn finish_fit(
   let weighted_rms = residual_scale *
     (squared_error / total_weight).sqrt() /
     boost
-  if !finite(weighted_rms) {
+  if !finite(weighted_rms / data_scale) {
     return Err(InvalidInput("fit residual overflow"))
   }
   // Evaluate residuals before adding the DC component back. The degree-zero

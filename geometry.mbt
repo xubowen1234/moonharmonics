@@ -8,6 +8,12 @@ struct Direction {
   ct : Double
   cp : Double
   sp : Double
+  // Only extreme Cartesian ratios need a deferred binary exponent.
+  // st, ct, cp and sp then hold the corresponding significands.
+  st_exp : Int32
+  ct_exp : Int32
+  cp_exp : Int32
+  sp_exp : Int32
   // A nonzero denominator records the exact longitude of a tensor sample.
   grid_index : Int32
   grid_count : Int32
@@ -43,6 +49,10 @@ pub fn Direction::new(
   Ok({
     theta,
     phi: reduced,
+    st_exp: 0,
+    ct_exp: 0,
+    cp_exp: 0,
+    sp_exp: 0,
     grid_index,
     grid_count,
     st: if theta == @math.PI {
@@ -79,7 +89,25 @@ pub fn Direction::phi(self : Direction) -> Double {
 ///|
 /// Return the Cartesian unit vector, with theta measured from the positive z axis.
 pub fn Direction::cartesian(self : Direction) -> (Double, Double, Double) {
-  (self.st * self.cp, self.st * self.sp, self.ct)
+  (
+    polar_product(self.st, self.cp, self.st_exp + self.cp_exp),
+    polar_product(self.st, self.sp, self.st_exp + self.sp_exp),
+    @math.scalbn(self.ct, self.ct_exp),
+  )
+}
+
+///|
+/// Return a/b with full precision even if the quotient would be subnormal
+/// or zero. b is positive and |a| <= b. Scale operands separately so that
+/// even an input spanning the entire binary64 range has a normal mantissa.
+fn cartesian_ratio(a : Double, b : Double) -> (Double, Int32) {
+  let r = a / b
+  if a == 0.0 || r.abs() >= 1.0e-280 {
+    return (r, 0)
+  }
+  let ea = @math.log2(a.abs()).floor().to_int()
+  let eb = @math.log2(b).floor().to_int()
+  (@math.scalbn(a, -ea) / @math.scalbn(b, -eb), ea - eb)
 }
 
 ///|
@@ -96,25 +124,33 @@ pub fn Direction::from_cartesian(
   if scale == 0.0 {
     return Err(InvalidInput("zero vector has no direction"))
   }
-  let c = z / scale
-  // Normalize azimuth separately, even when z dominates the vector.
+  let (c, ct_exp) = cartesian_ratio(z, scale)
   let transverse_scale = @cmp.maximum(x.abs(), y.abs())
-  let (transverse, cp, sp) = if transverse_scale == 0.0 {
-    (0.0, 1.0, 0.0)
+  let (radius, st_exp) = cartesian_ratio(transverse_scale, scale)
+  // Normalize azimuth separately; never round radius * length before
+  // applying an azimuth or a spectrum coefficient.
+  let (length, cp, sp, cp_exp, sp_exp) = if transverse_scale == 0.0 {
+    (1.0, 1.0, 0.0, 0, 0)
   } else {
-    let a = x / transverse_scale
-    let b = y / transverse_scale
-    let length = (a * a + b * b).sqrt()
-    (transverse_scale / scale * length, a / length, b / length)
+    let (a, ax) = cartesian_ratio(x, transverse_scale)
+    let (b, by) = cartesian_ratio(y, transverse_scale)
+    let length = if ax == 0 && by == 0 { (a * a + b * b).sqrt() } else { 1.0 }
+    (length, a / length, b / length, ax, by)
   }
-  let norm = (transverse * transverse + c * c).sqrt()
+  let transverse = @math.scalbn(radius * length, st_exp)
+  let axial = @math.scalbn(c, ct_exp)
+  let norm = (transverse * transverse + axial * axial).sqrt()
   Ok({
-    theta: @math.atan2(transverse, c),
-    phi: @math.atan2(sp, cp),
+    theta: @math.atan2(transverse, axial),
+    phi: @math.atan2(@math.scalbn(sp, sp_exp), @math.scalbn(cp, cp_exp)),
     grid_index: 0,
     grid_count: 0,
-    st: transverse / norm,
+    st: radius * length / norm,
     ct: c / norm,
+    st_exp,
+    ct_exp,
+    cp_exp,
+    sp_exp,
     cp,
     sp,
   })
@@ -151,17 +187,29 @@ fn signed_angle(angle : Double) -> Double {
 }
 
 ///|
-/// Advance exp(i*m*phi) without rounding a small Cartesian offset away.
+/// Advance exp(i*m*phi). If one azimuth component has a deferred exponent,
+/// the other one is exactly +/-1 at working precision. Relative corrections
+/// to the small component are O((m*offset)^2), below binary64 even at m=64.
 fn Direction::next_phase(
   self : Direction,
   order : Int32,
   c : Double,
   s : Double,
-) -> (Double, Double) {
+) -> (Double, Double, Int32, Int32) {
   if self.grid_count != 0 {
-    return grid_phase(order * self.grid_index, self.grid_count)
+    let (x, y) = grid_phase(order * self.grid_index, self.grid_count)
+    return (x, y, 0, 0)
   }
-  (self.cp * c - self.sp * s, self.sp * c + self.cp * s)
+  if self.cp_exp != 0 || self.sp_exp != 0 {
+    let (k, offset, shift) = if self.cp_exp != 0 {
+      (if self.sp > 0.0 { 1 } else { -1 }, -self.sp * self.cp, self.cp_exp)
+    } else {
+      (if self.cp > 0.0 { 0 } else { 2 }, self.cp * self.sp, self.sp_exp)
+    }
+    let (x, y) = quarter_turn(k * order, 1.0, order.to_double() * offset)
+    return if k * order % 2 == 0 { (x, y, 0, shift) } else { (x, y, shift, 0) }
+  }
+  (self.cp * c - self.sp * s, self.sp * c + self.cp * s, 0, 0)
 }
 
 ///|
@@ -210,6 +258,10 @@ fn grid_direction(
     st: ((1.0 - x) * (1.0 + x)).sqrt(),
     cp,
     sp,
+    st_exp: 0,
+    ct_exp: 0,
+    cp_exp: 0,
+    sp_exp: 0,
     grid_index: index,
     grid_count: count,
   }

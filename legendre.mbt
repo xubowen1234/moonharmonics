@@ -12,14 +12,19 @@ pub fn normalized_legendre(
   if !finite(x) || x < -1.0 || x > 1.0 {
     return Err(InvalidInput("Legendre argument outside [-1,1]"))
   }
-  let (odd, even, shift) = equator_factors(x)
-  let s = @cmp.maximum(0.0, (1.0 - x) * (1.0 + x)).sqrt()
+  let (odd, even, equator) = equator_factors(x)
+  let (s, pole) = polar_factors(@cmp.maximum(0.0, (1.0 - x) * (1.0 + x)).sqrt())
+  // q_mm can underflow before the recurrence reaches a representable q_lm.
+  // Keep both shared powers outside the recurrence until the final rounding.
   let values = legendre_factors(degree, odd, even, s)
-  if shift != 0 {
+  if pole != 0 || equator != 0 {
     for l in 1..<=degree {
-      for m = l - 1; m >= 0; m = m - 2 {
-        let i = index_of(l, m)
-        values[i] = @math.scalbn(values[i], shift)
+      for m in 0..<=l {
+        let shift = m * pole + (l - m) % 2 * equator
+        if shift != 0 {
+          let i = index_of(l, m)
+          values[i] = @math.scalbn(values[i], shift)
+        }
       }
     }
   }
@@ -30,7 +35,12 @@ pub fn normalized_legendre(
 /// q_lm is odd in x when l-m is odd. Defer one exponent on those rows:
 /// the even -> odd transition divides x by 2^shift; the reverse restores it.
 /// The theta derivative has opposite parity and uses the same two factors.
-fn equator_factors(x : Double) -> (Double, Double, Int32) {
+fn equator_factors(x : Double, extra~ : Int32 = 0) -> (Double, Double, Int32) {
+  if extra != 0 {
+    // x is the mantissa of a Cartesian ratio below 1e-280. The reverse
+    // transition contains its square, negligible next to the even term.
+    return (x, 0.0, extra)
+  }
   let (odd, shift) = polar_factors(x)
   let even = if shift == 0 { x } else { @math.scalbn(x, shift) }
   (odd, even, shift)

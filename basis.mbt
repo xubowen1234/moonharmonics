@@ -38,25 +38,107 @@ fn polar_product(amplitude : Double, factor : Double, shift : Int32) -> Double {
 }
 
 ///|
+/// Keep a small weighted term in units of 2^-512. The angular factors
+/// can make it tiny even when the amplitude is large. Recompute from
+/// the operands, not from the possibly rounded (or zero) product.
+fn split_product(a : Double, b : Double, shift : Int32) -> (Double, Double) {
+  let term = polar_product(a, b, shift)
+  if term.abs() >= 0x1.0p-512 || a == 0.0 || b == 0.0 {
+    return (term, 0.0)
+  }
+  // A deferred exponent can absorb the boost. Otherwise |a*b| < 1,
+  // so the smaller factor can be scaled up before multiplication.
+  let low = if shift <= -512 {
+    polar_product(a, b, shift + 512)
+  } else if a.abs() < b.abs() {
+    polar_product(a * 0x1.0p512, b, shift)
+  } else {
+    polar_product(a, b * 0x1.0p512, shift)
+  }
+  (0.0, low)
+}
+
+///|
+/// Apply compensation separately to each scale, including tiny products
+/// that would round to zero before summation or before undoing headroom.
+priv struct PolarSum {
+  mut high : Double
+  mut error : Double
+  mut low : Double
+  mut tail : Double
+}
+
+///|
+fn PolarSum::new() -> PolarSum {
+  { high: 0.0, error: 0.0, low: 0.0, tail: 0.0, }
+}
+
+///|
+fn PolarSum::add(self : PolarSum, hi : Double, lo : Double) -> Unit {
+  if hi != 0.0 {
+    self.error += sum_error(self.high, hi)
+    self.high += hi
+  }
+  if lo != 0.0 {
+    self.tail += sum_error(self.low, lo)
+    self.low += lo
+  }
+}
+
+///|
+fn PolarSum::product(
+  self : PolarSum,
+  a : Double,
+  b : Double,
+  shift : Int32,
+) -> Unit {
+  if a == 0.0 || b == 0.0 {
+    return
+  }
+  let (hi, lo) = split_product(a, b, shift)
+  self.add(hi, lo)
+}
+
+///|
+fn PolarSum::result(self : PolarSum, scale : Double) -> Double {
+  (self.high + self.error) / scale +
+  (self.low + self.tail) * (0x1.0p-512 / scale)
+}
+
+///|
 /// Form one weighted term per signed mode without first rounding a tiny
 /// basis to zero. Used for field evaluation, directional encoding and projection.
 fn basis_terms(
   degree : Int32,
   direction : Direction,
   amplitude : (Int32) -> Double,
+  tiny~ : Array[Double]? = None,
 ) -> Array[Double] {
+  let weighted = fn(i : Int32, factor : Double, shift : Int32) {
+    match tiny {
+      None => polar_product(amplitude(i), factor, shift)
+      Some(low) => {
+        let (hi, lo) = split_product(amplitude(i), factor, shift)
+        low[i] = lo
+        hi
+      }
+    }
+  }
   let (s, deferred) = polar_factors(direction.st)
-  let (odd, even, equator) = equator_factors(direction.ct)
+  let (odd, even, equator) = equator_factors(
+    direction.ct,
+    extra=direction.ct_exp,
+  )
   let q = legendre_factors(degree, odd, even, s)
   for l in 0..<=degree {
     let i = index_of(l, 0)
-    q[i] = polar_product(amplitude(i), q[i], l % 2 * equator)
+    q[i] = weighted(i, q[i], l % 2 * equator)
   }
   let root_two = 2.0.sqrt()
   let mut c = 1.0
   let mut sphi = 0.0
   for m = 1; m <= degree; m = m + 1 {
-    let (next_c, next_s) = direction.next_phase(m, c, sphi)
+    let (next_c, next_s, cx, sy) = direction.next_phase(m, c, sphi)
     c = next_c
     sphi = next_s
     let (cosine, c_shift) = polar_factors(c)
@@ -64,10 +146,10 @@ fn basis_terms(
     for l = m; l <= degree; l = l + 1 {
       let pos = index_of(l, m)
       let neg = index_of(l, -m)
-      let shift = deferred * m + (l - m) % 2 * equator
+      let shift = (deferred + direction.st_exp) * m + (l - m) % 2 * equator
       let value = q[pos] * root_two
-      q[pos] = polar_product(amplitude(pos), value * cosine, shift + c_shift)
-      q[neg] = polar_product(amplitude(neg), value * sine, shift + s_shift)
+      q[pos] = weighted(pos, value * cosine, shift + c_shift + cx)
+      q[neg] = weighted(neg, value * sine, shift + s_shift + sy)
     }
   }
   q

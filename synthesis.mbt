@@ -20,14 +20,18 @@ fn Spectrum::evaluate_part(
   coeffs : Array[Double],
   scale : Double,
 ) -> Result[Double, HarmonicError] {
-  let terms = basis_terms(self.degree, direction, fn(i) { coeffs[i] * scale })
-  let mut sum = 0.0
-  let mut correction = 0.0
-  for term in terms {
-    correction += sum_error(sum, term)
-    sum += term
+  let tiny = Array::make(coeffs.length(), 0.0)
+  let terms = basis_terms(
+    self.degree,
+    direction,
+    fn(i) { coeffs[i] * scale },
+    tiny=Some(tiny),
+  )
+  let total = PolarSum::new()
+  for i in 0..<terms.length() {
+    total.add(terms[i], tiny[i])
   }
-  sum = (sum + correction) / scale
+  let sum = total.result(scale)
   if !finite(sum) {
     Err(InvalidInput("synthesis overflow"))
   } else {
