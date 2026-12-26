@@ -17,6 +17,10 @@ struct Direction {
   // A nonzero denominator records the exact longitude of a tensor sample.
   grid_index : Int32
   grid_count : Int32
+  // Exact colatitude in turns (zero denominator means unknown). Never
+  // infer it from a rounded atan2, including after a Cartesian rotation.
+  ring : (Int32, Int32)
+  side : SidePhase?
 }
 
 ///|
@@ -55,6 +59,8 @@ pub fn Direction::new(
     sp_exp: 0,
     grid_index,
     grid_count,
+    ring: binary_longitude(theta),
+    side: None,
     st: if theta == @math.PI {
       0.0
     } else {
@@ -145,6 +151,8 @@ pub fn Direction::from_cartesian(
     phi: @math.atan2(@math.scalbn(sp, sp_exp), @math.scalbn(cp, cp_exp)),
     grid_index: 0,
     grid_count: 0,
+    ring: (0, 0),
+    side: None,
     st: radius * length / norm,
     ct: c / norm,
     st_exp,
@@ -244,6 +252,7 @@ fn grid_direction(
   x : Double,
   index : Int32,
   count : Int32,
+  ring~ : (Int32, Int32) = (0, 0),
 ) -> Direction {
   let (cp, sp) = grid_phase(index, count)
   let phi = if 4 * index % count == 0 {
@@ -264,6 +273,8 @@ fn grid_direction(
     sp_exp: 0,
     grid_index: index,
     grid_count: count,
+    ring,
+    side: None,
   }
 }
 

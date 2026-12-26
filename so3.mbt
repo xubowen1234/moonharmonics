@@ -57,24 +57,70 @@ fn Direction::with_exact_octant(self : Direction) -> Direction {
 }
 
 ///|
-/// Preserve rational longitudes and deferred exponents. The denominator
-/// is bounded by lcm(original count, 256), even after repeated turns.
+/// Reflect the cosine if requested, then add shift/256 turns. The
+/// denominator stays bounded by lcm(original count, 256).
+fn turn_phase(
+  phase : (Int32, Int32),
+  shift : Int32,
+  flip : Bool,
+) -> (Int32, Int32) {
+  let (i, count) = phase
+  if count == 0 || (shift == 0 && !flip) {
+    return phase
+  }
+  let mut n = count
+  while n * shift % 256 != 0 || (flip && n % 2 != 0) {
+    n = n * 2
+  }
+  let origin = i * (n / count)
+  let start = if flip { n + n / 2 - origin } else { origin }
+  ((start + n * shift / 256) % n, n)
+}
+
+///|
+/// A signed permutation can move the known XY phase into the (Z,U)
+/// plane, U = X or Y. It is not a longitude there. Keep it separate
+/// until a later permutation returns that plane to XY.
+priv struct SidePhase {
+  toward_x : Bool
+  phase : (Int32, Int32)
+  ring : (Int32, Int32) // inclination from the remaining axis
+}
+
+///|
+fn SidePhase::axial_turn(
+  self : SidePhase,
+  shift : Int32,
+  flip : Bool,
+) -> SidePhase {
+  let toward_x = self.toward_x != (shift % 128 == 64)
+  // Apply the signed permutation to (+1,+1) to read both output signs.
+  let (x, y) = quarter_turn(shift / 64, if flip { -1.0 } else { 1.0 }, 1.0)
+  let (u, v) = if toward_x { (x, y) } else { (y, x) }
+  let phase = turn_phase(self.phase, 0, flip)
+  let (i, n) = phase
+  {
+    toward_x,
+    phase: if u < 0.0 && i != 0 {
+      (n - i, n)
+    } else {
+      phase
+    },
+    ring: turn_phase(self.ring, 0, v < 0.0),
+  }
+}
+
+///|
 fn Direction::axial_turn(
   self : Direction,
   shift : Int32,
   flip : Bool,
 ) -> Direction {
-  let (index, count) = if self.grid_count == 0 {
-    (0, 0)
-  } else {
-    let mut n = self.grid_count
-    while n * shift % 256 != 0 || (flip && n % 2 != 0) {
-      n = n * 2
-    }
-    let origin = self.grid_index * (n / self.grid_count)
-    let start = if flip { n + n / 2 - origin } else { origin }
-    ((start + n * shift / 256) % n, n)
-  }
+  let (index, count) = turn_phase(
+    (self.grid_index, self.grid_count),
+    shift,
+    flip,
+  )
   let (cp, sp) = if shift % 64 == 0 {
     quarter_turn(shift / 64, if flip { -self.cp } else { self.cp }, self.sp)
   } else {
@@ -108,6 +154,67 @@ fn Direction::axial_turn(
     sp_exp: se,
     grid_index: index,
     grid_count: count,
+    ring: turn_phase(self.ring, 0, flip),
+    side: match self.side {
+      Some(s) if shift % 64 == 0 => Some(s.axial_turn(shift, flip))
+      _ => None
+    },
+  }
+}
+
+///|
+/// Ry(±π/2) maps (x,y,z) to (±z,y,∓x). Transport only certified
+/// phases; zero tests use the significands, not scaled Cartesian values.
+fn Direction::permuted_y(
+  self : Direction,
+  out : Direction,
+  positive : Bool,
+) -> Direction {
+  let longitude = (self.grid_index, self.grid_count)
+  if self.st == 0.0 || self.cp == 0.0 {
+    // In the YZ plane the new longitude is ±theta, reflected across
+    // the Y axis for a negative turn.
+    let (i, n) = self.ring
+    let signed = if self.sp < 0.0 && i != 0 { (n - i, n) } else { self.ring }
+    let (index, count) = turn_phase(signed, 0, !positive)
+    return { ..out, grid_index: index, grid_count: count, ring: (1, 4), }
+  }
+  if self.ct == 0.0 || self.sp == 0.0 {
+    // Equator: cos(theta') = ∓cos(phi). XZ: cos(theta') = ∓sign(x)sin(theta).
+    let (i, n) = if self.ct == 0.0 {
+      turn_phase(longitude, 0, positive)
+    } else {
+      let shift = if positive == (self.cp > 0.0) { 64 } else { 192 }
+      turn_phase(self.ring, shift, false)
+    }
+    return { ..out, ring: (@cmp.minimum(i, n - i), n), }
+  }
+  match self.side {
+    Some(s) if s.toward_x => {
+      // (z,x) -> (∓x,±z) stays in the same plane.
+      let phase = turn_phase(s.phase, if positive { 64 } else { 192 }, false)
+      { ..out, side: Some({ ..s, phase, }), }
+    }
+    Some(s) => {
+      // (z,y) -> (±z,y) is once again a longitude.
+      let (index, count) = turn_phase(s.phase, 0, !positive)
+      {
+        ..out,
+        grid_index: index,
+        grid_count: count,
+        ring: turn_phase(s.ring, 0, positive),
+      }
+    }
+    None if self.grid_count != 0 || self.ring.1 != 0 => {
+      // (x,y) -> (∓x,y) in the new (z,y) plane.
+      let side : SidePhase = {
+        toward_x: false,
+        phase: turn_phase(longitude, 0, positive),
+        ring: turn_phase(self.ring, 0, !positive),
+      }
+      { ..out, side: Some(side), }
+    }
+    None => out
   }
 }
 
@@ -147,11 +254,13 @@ pub fn Direction::rotate_zyz(
   // the final weighted harmonic is representable.
   let (gi, gn) = binary_longitude(g)
   let meridian = self.with_exact_octant()
-  let exact_inner = gn != 0 && meridian.grid_count != 0
+  let quarter_y = b.abs() == @math.PI / 2.0
+  let exact_inner = gn != 0 &&
+    (meridian.grid_count != 0 || (quarter_y && gi % 64 == 0))
   let start = if exact_inner && gi != 0 {
     meridian.axial_turn(gi, false)
   } else {
-    self
+    meridian
   }
   let (st, e) = polar_factors(start.st)
   let radius = (st, e + start.st_exp)
@@ -161,10 +270,22 @@ pub fn Direction::rotate_zyz(
   let (u, v) = if exact_inner { (x, y) } else { turn_components(g, x, y) }
   let (w, h) = turn_components(-b, u, z)
   let (ai, an) = binary_longitude(a)
-  if an != 0 &&
-    (w.0 == 0.0 || v.0 == 0.0 || (w.1 == v.1 && w.0.abs() == v.0.abs())) {
-    let before = rotated_direction(w, v, h).with_exact_octant()
-    if before.grid_count != 0 {
+  let permutation = exact_inner && quarter_y
+  let octant = w.0 == 0.0 ||
+    v.0 == 0.0 ||
+    (w.1 == v.1 && w.0.abs() == v.0.abs())
+  if an != 0 && (permutation || octant) {
+    let middle = rotated_direction(w, v, h)
+    let node = if permutation {
+      start.permuted_y(middle, b > 0.0)
+    } else {
+      middle
+    }
+    let before = if octant { node.with_exact_octant() } else { node }
+    if ai == 0 {
+      return Ok(before)
+    }
+    if before.grid_count != 0 || (permutation && ai % 64 == 0) {
       return Ok(before.axial_turn(ai, false))
     }
   }
@@ -265,6 +386,8 @@ fn rotated_direction(
     sp_exp: se,
     grid_index: 0,
     grid_count: 0,
+    ring: (0, 0),
+    side: None,
   }
 }
 

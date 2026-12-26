@@ -182,19 +182,24 @@ fn Spectrum::gradient_part(
       }
     }
   }
-  // Two individually normal direction cosines may have a subnormal
-  // product. Carry the axial exponent until the derivative is included.
+  // Factor the azimuth too: even a normal axial cosine times a
+  // subnormal sin(phi) can round to zero before a large derivative
+  // is applied. Cartesian inputs may already carry a deferred exponent.
   let (axial, exponent) = polar_factors(x)
   let shift = direction.ct_exp + exponent
+  let (cp, cp_shift) = polar_factors(direction.cp)
+  let (sp, sp_shift) = polar_factors(direction.sp)
+  let cx = direction.cp_exp + cp_shift
+  let sy = direction.sp_exp + sp_shift
   let z_sum = PolarSum::new()
   if cartesian {
-    x_sum.project(dp, direction.cp, direction.cp_exp)
-    y_sum.project(dp, direction.sp, direction.sp_exp)
+    x_sum.project(dp, cp, cx)
+    y_sum.project(dp, sp, sy)
   } else {
-    x_sum.project(dt, axial * direction.cp, shift + direction.cp_exp)
-    x_sum.project(dp, -direction.sp, direction.sp_exp)
-    y_sum.project(dt, axial * direction.sp, shift + direction.sp_exp)
-    y_sum.project(dp, direction.cp, direction.cp_exp)
+    x_sum.project(dt, axial * cp, shift + cx)
+    x_sum.project(dp, -sp, sy)
+    y_sum.project(dt, axial * sp, shift + sy)
+    y_sum.project(dp, cp, cx)
   }
   z_sum.project(dt, -base, deferred)
   let gx = x_sum.result(scale)

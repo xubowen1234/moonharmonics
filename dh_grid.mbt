@@ -82,6 +82,7 @@ pub fn DriscollHealyGrid::direction(
       grid_phase(ring, 4 * self.n).0,
       longitude,
       self.longitudes(),
+      ring=(ring, 4 * self.n),
     ),
   )
 }

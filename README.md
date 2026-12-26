@@ -8,10 +8,10 @@ MoonHarmonics 是 MoonBit 的实球谐分析与谱算子库，用于把单位球
 
 本项目使用 `moonc` 与 `moonbitlang/core` 版本 `1.0.0-rc3+59b6157b9`（`moon` / `moonrun 0.1.20261218`）。CI 固定同一官方工具链，覆盖 `wasm-gc`、`wasm`、`js`、Linux `native`。JS 运行需要 Node.js；Windows native 需要 MSVC C++ 工具和 Windows SDK。本机缺少该工具链，不能把 Windows native 构建计为本地通过。
 
-在 MoonBit 消费模块根目录安装 `0.2.9`：
+在 MoonBit 消费模块根目录安装 `0.2.10`：
 
 ```sh
-moon add xubowen1234/moonharmonics@0.2.9
+moon add xubowen1234/moonharmonics@0.2.10
 ```
 
 在消费包的 `moon.pkg` 添加：
@@ -49,7 +49,7 @@ fn main {
 - 热方程平滑、带通及余弦渐消、Laplacian、零均值 Poisson 和屏蔽 Poisson 求解。
 - 任意 SO(3) 主动旋转（ZYZ 欧拉角）、方向编码、纬圈对称核卷积、包含高偶数阶的 Lambertian 核。
 - 有极点极限的笛卡尔切向梯度、精确经度导数。
-- 不规则样本的加权拟合（零阶用补偿加权均值，1–12 阶用带列主元的 Householder QR），严格版本化 JSON，以及三种归一化、两种相位、三种排列的 18 种组合双向转换（含 SN3D、N3D/ACN）。
+- 不规则样本的加权拟合（零阶用精确累加的加权均值，1–12 阶用带列主元的 Householder QR），严格版本化 JSON，以及三种归一化、两种相位、三种排列的 18 种组合双向转换（含 SN3D、N3D/ACN）。
 
 ## 数据模型与数学约定
 
@@ -94,7 +94,7 @@ SHTOOLS 提供 DH 等角与 Gauss–Legendre 网格的球谐展开/重建，也�
 
 `fit_weighted(L, directions, values, weights)` 求最小化 `sum w_i*(f_i-y_i)^2`。支持 `L<=12`、最多 4096 行，权重有限且非负。QR 对秩不足返回 `SingularSystem`，不返回伪逆最小范数解。`diagonal_ratio()` 是 QR 对角线比值诊断，不是严格条件数。用于统计拟合的权重和流式投影的立体角权重具有不同含义。
 
-`from_convention` / `to_convention` 显式选择 `Orthonormal`、`FourPi`、`Schmidt`，`CondonShortley` / `PhaseFree`，以及 `Signed`、`Interleaved`、`CosineThenSine` 排列。`FourPi + PhaseFree + Signed` 对应 N3D/ACN，`Schmidt + PhaseFree + Signed` 对应 SN3D/ACN。旧接口 `to_sn3d()` 返回无 CS 相位的 SN3D **展开系数**，不是基函数采样值；打包次序保持不变。JSON 固定格式 `moonharmonics-real-v1`，携带 `orthonormal-cs-l*l+l+m` 约定，拒绝重复键、未知字段及错误形状。解码时按原始十进制数值判断 `degree` 是否为整数，不接受因浮点舍入才变成整数的值。格式和旋转资料见仓库 `docs/`。
+`from_convention` / `to_convention` 显式选择 `Orthonormal`、`FourPi`、`Schmidt`，`CondonShortley` / `PhaseFree`，以及 `Signed`、`Interleaved`、`CosineThenSine` 排列。`FourPi + PhaseFree + Signed` 对应 N3D/ACN，`Schmidt + PhaseFree + Signed` 对应 SN3D/ACN。旧接口 `to_sn3d()` 返回无 CS 相位的 SN3D **展开系数**，不是基函数采样值；打包次序保持不变。JSON 固定格式 `moonharmonics-real-v1`，携带 `orthonormal-cs-l*l+l+m` 约定，拒绝未知字段及错误形状。读取外部文本时请用 `Spectrum::from_json_string`：它还会拒绝重复键，并按原始十进制数值检查 `degree` 是否为整数，不接受因浮点舍入才变成整数的值。`Spectrum::from_json` 接收已解析的 `Json`，不能恢复上游解析时丢弃的重复键或数字原文。格式和旋转资料见仓库 `docs/`。
 
 ## 三个可运行工作流
 
@@ -120,7 +120,7 @@ moon build --target wasm-gc --deny-warn
 moon test --target wasm-gc --deny-warn
 ```
 
-将目标替换为 `wasm`、`js` 或 `native` 可复核其他后端。0.2.9 共含 116 个测试用例，其中 22 个是本版新增的回归用例。测试包括全部 4225 模式索引、解析一阶/二阶基、64 阶加法定理及反演、Gauss 求积多项式精度、DH1 面积与 0/1/4/12/32/64 阶正反变换、Parseval、独立解析场、旋转相位、SO(3) 逆变换/组合/逐带能量及 64 阶稳定性、18 种约定往返和独立带标记、Poisson 符号、梯度极点极限、病态拟合拒绝、JSON 歧义、溢出和错误输入。测试用例内部遍历大量模式，测试数量不等于数值比较数量。
+将目标替换为 `wasm`、`js` 或 `native` 可复核其他后端。0.2.10 含 150 个测试用例。测试包括全部 4225 模式索引、解析一阶/二阶基、64 阶加法定理及反演、Gauss 求积多项式精度、DH1 面积与 0/1/4/12/32/64 阶正反变换、Parseval、独立解析场、旋转相位、SO(3) 逆变换/组合/逐带能量及 64 阶稳定性、18 种约定往返和独立带标记、Poisson 符号、梯度极点极限、病态拟合拒绝、JSON 歧义、溢出和错误输入。测试用例内部遍历大量模式，测试数量不等于数值比较数量。
 
 开发验证脚本另外使用 SciPy 作为独立参考（不是运行时依赖）：
 
@@ -132,9 +132,9 @@ python scripts/fit_reference_check.py --target wasm-gc
 
 它独立比较 64 阶实基、256 节点求积、16 阶 Gauss–Legendre 与 DH1 正反变换、解析导数、64 阶 Lambertian 系数和带噪声加权拟合，并用独立三维旋转后的 SciPy 球谐验证 64 阶旋转，使用稠密 Padé 矩阵指数对照最高阶系数，逐项验证 18 种约定的导入与导出。每个后端执行 112,152 次标量比较。拟合参考使用 SVD，区别于本库 QR。脚本打印实际比较数量及最大绝对误差；阈值和输入在脚本中固定，不能用一次往返测试替代独立参考。详细输入与实测误差见仓库 `docs/numerical-validation.md`。
 
-加权拟合允许零权重：对应有限值样本在输入校验后从缩放、求解、秩和残差计算中排除；非有限观测值即使权重为零也会被拒绝。全部权重为零、有效样本不足或秩不足仍返回错误。各阶拟合对相近观测先减去公共偏移，计算残差后再将偏移还原到常数项。多列 QR 使用归一化的权重平方根，在列主元选择后同步调换矩阵和右端项的行，并对范数与内积作补偿求和。相同方向的重复观测在 QR 右端使用组内补偿加权均值；矩阵行及残差仍对应所有原始正权重观测，不丢弃组内离散度。极小观测值在计算系数与残差后再还原尺度。残差使用二进制缩放，先累积平方和，再还原量级。独立 SVD 与 800 位 Decimal 脚本另做 40 组、400 次标量比较，覆盖极端权重、行重排、大数消减、相邻浮点数和零权重变体。
+加权拟合允许零权重：对应有限值样本在输入校验后从缩放、求解、秩和残差计算中排除；非有限观测值即使权重为零也会被拒绝。全部权重为零、有效样本不足或秩不足仍返回错误。对相近观测，使用按全部正权重计算的均值作为公共偏移，避免拆分一条观测改变偏移的选择。零阶直接从加权均值计算系数；多列 QR 在计算残差后再还原常数项。多列 QR 使用归一化的权重平方根，在列主元选择后同步调换矩阵和右端项的行，并对范数与内积作补偿求和。全局均值及同一方向的重复观测使用 `moonbitlang/core/bigint` 精确累加二进制权重与加权乘积，再将组内均值或中心化偏移舍入为 Double。多列拟合只在 QR 右端使用分组结果；矩阵行及残差仍对应所有原始正权重观测，不丢弃组内离散度。极小观测值在计算系数与残差后再还原尺度。残差使用二进制缩放，先累积平方和，再还原量级。独立 SVD 与 800 位 Decimal 脚本另做 40 组、400 次标量比较，覆盖极端权重、行重排、大数消减、相邻浮点数和零权重变体。
 
-谱能量先归一化再累加平方，梯度能量跳过没有贡献的常数带。`parseval_defect()` 用同一尺度比较采样与系数，返回 `|采样能量-E|/max(1,E)`，其中 `E` 为系数能量。比例或 `rms()` 可表示时，不要求原始平方能量也可表示；直接查询超出 Double 范围的能量仍会报错。
+谱能量先归一化再累加平方，梯度能量跳过没有贡献的常数带。`parseval_defect()` 用同一尺度比较采样与系数，返回 `|采样能量-E|/max(1,E)`，其中 `E` 为系数能量。比例或 `rms()` 可表示时，不要求原始平方能量也可表示；直接查询超出 Double 范围的能量仍会报错。`TangentGradient::norm()` 直接返回 `Double`；若向量长度超出可表示范围，结果为正无穷。
 
 网格的经线相位按整数下标约化，赤道与对称纬圈使用同一套节点。绕轴转过精确直角或半周时，按符号和奇偶性处理本应为零的分量，不用容差把邻近角度当成直角。求积、合成、梯度和网格分析对极小量单独缩放，避免在叠加前丢掉本可表示的结果。复现这些边界用例可运行 `moon test symmetry_wbtest.mbt --target wasm-gc`。
 

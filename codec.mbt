@@ -18,8 +18,17 @@ pub fn Spectrum::to_json_string(self : Spectrum) -> String {
 
 ///|
 /// Strict decoding: reject unknown/missing fields and convention mismatches.
-/// JSON callers cannot omit the phase tag or rely on an inferred coefficient shape.
+/// When present, a number's original JSON token takes precedence over the
+/// cached Double. Without it, only the supplied Double can be checked.
 pub fn Spectrum::from_json(value : Json) -> Result[Spectrum, HarmonicError] {
+  decode_spectrum_json(value, compacted=false)
+}
+
+///|
+fn decode_spectrum_json(
+  value : Json,
+  compacted~ : Bool,
+) -> Result[Spectrum, HarmonicError] {
   let object = match value {
     Object(o) => o
     _ => return Err(InvalidInput("spectrum must be a JSON object"))
@@ -37,8 +46,14 @@ pub fn Spectrum::from_json(value : Json) -> Result[Spectrum, HarmonicError] {
   }
   let degree = match object.get("degree") {
     Some(Number(d, repr~)) => {
-      if repr is Some(token) && !integral_degree_token(token, d) {
-        return Err(InvalidInput("invalid JSON degree"))
+      let d = match repr {
+        Some(token) => {
+          guard spectrum_number(token, degree=true) is Some(number) else {
+            return Err(InvalidInput("invalid JSON degree"))
+          }
+          number
+        }
+        None => d
       }
       if !finite(d) || d < 0.0 || d > MAX_DEGREE.to_double() || d.floor() != d {
         return Err(InvalidInput("invalid JSON degree"))
@@ -58,7 +73,17 @@ pub fn Spectrum::from_json(value : Json) -> Result[Spectrum, HarmonicError] {
   let coefficients = Array::make(n, 0.0)
   for i = 0; i < n; i = i + 1 {
     match raw[i] {
-      Number(d, ..) => coefficients[i] = d
+      Number(d, repr~) =>
+        // Only the string entry point has already normalized long literals
+        // before core converted them. A caller-supplied repr is authoritative.
+        if !compacted && repr is Some(token) {
+          guard spectrum_number(token) is Some(number) else {
+            return Err(InvalidInput("invalid JSON coefficient"))
+          }
+          coefficients[i] = number
+        } else {
+          coefficients[i] = d
+        }
       _ => return Err(InvalidInput("coefficient must be numeric"))
     }
   }
@@ -75,17 +100,36 @@ pub fn Spectrum::from_json_string(
   }
   // Core 1.0 uses a stack-safe parser; its old depth argument no longer rejects
   // nesting. Preserve this format's input bound before constructing JSON trees.
-  if !spectrum_json_depth_ok(text) {
+  let long_numbers = []
+  if !spectrum_json_depth_ok(text, long_numbers~) {
     return Err(InvalidInput("spectrum JSON exceeds eight nesting levels"))
   }
+  // Avoid feeding unbounded mantissas to core, even for values that will
+  // overflow. Keep the original text and core's fast path for ordinary JSON.
+  let input = if long_numbers.is_empty() {
+    text
+  } else {
+    let out = StringBuilder()
+    let mut prev = 0
+    for (start, end) in long_numbers {
+      guard compact_spectrum_decimal(text[start:end]) is Some(number) else {
+        return Err(InvalidInput("invalid spectrum JSON number"))
+      }
+      out.write_view(text[prev:start])
+      out.write_string(number)
+      prev = end
+    }
+    out.write_view(text[prev:])
+    out.to_string()
+  }
   let json = @json.parse(
-    text,
+    input,
     reject_duplicate_keys=true,
     preserve_number_repr=true,
   ) catch {
     _ => return Err(InvalidInput("invalid spectrum JSON"))
   }
-  Spectrum::from_json(json)
+  decode_spectrum_json(json, compacted=true)
 }
 
 ///|
@@ -108,11 +152,19 @@ pub fn Spectrum::to_sn3d(
 }
 
 ///|
-fn spectrum_json_depth_ok(text : String) -> Bool {
+// Collect oversized numeric runs during the existing depth scan. Only the
+// strict decimal grammar below may authorize replacing a run, never a prefix.
+fn spectrum_json_depth_ok(
+  text : String,
+  long_numbers~ : Array[(Int32, Int32)] = [],
+) -> Bool {
   let mut depth = 0
   let mut quoted = false
   let mut escaped = false
-  for c in text.iter() {
+  let mut i = 0
+  while i < text.length() {
+    let c = text[i]
+    i += 1
     if quoted {
       if escaped {
         escaped = false
@@ -123,6 +175,15 @@ fn spectrum_json_depth_ok(text : String) -> Bool {
       }
     } else if c == '"' {
       quoted = true
+    } else if c is ('-' | '0'..<='9') {
+      let start = i - 1
+      while i < text.length() &&
+            text[i] is ('0'..<='9' | '.' | '-' | '+' | 'e' | 'E') {
+        i += 1
+      }
+      if i - start > SPECTRUM_DECIMAL_DIGITS {
+        long_numbers.push((start, i))
+      }
     } else if c == '{' || c == '[' {
       depth += 1
       if depth > 8 {
@@ -137,44 +198,104 @@ fn spectrum_json_depth_ok(text : String) -> Bool {
 }
 
 ///|
-/// A valid JSON decimal is integral iff its exponent cancels all fractional
-/// places except trailing zeroes. Checking the rounded Double alone accepts
-/// values immediately either side of an integer, including underflow to zero.
-fn integral_degree_token(token : String, value : Double) -> Bool {
+// Every binary64 rounding midpoint needs at most 768 significant decimal
+// digits (at worst a 54-bit integer times 5^1075). One extra sticky digit
+// distinguishes an exact tie from a nonzero tail arbitrarily far beyond it.
+const SPECTRUM_DECIMAL_DIGITS : Int32 = 768
+
+///|
+// Normalize the decimal point *before* conversion: core's fast path can cap
+// the explicit exponent at 100000 before subtracting the fractional length.
+// Keep nonzero underflow distinct from zero for the exact degree check.
+fn compact_spectrum_decimal(
+  token : StringView,
+  degree~ : Bool = false,
+) -> String? {
+  let (sign, mantissa, exponent) = lexmatch token {
+    (re"^-?" as sign) +
+    (re"(0|[1-9][0-9]*)(\.[0-9]+)?" as mantissa) +
+    (re"([eE][+\-]?[0-9]+)?" as exponent) +
+    re"$" => (sign, mantissa, exponent)
+    _ => return None
+  }
+  // A short coefficient needs only grammar validation and core conversion.
+  if !degree && token.length() <= SPECTRUM_DECIMAL_DIGITS {
+    return Some(token.to_owned())
+  }
+  // point counts places left of the decimal point relative to the first
+  // nonzero digit. significant excludes trailing zeros, even past the prefix.
+  let prefix = StringBuilder()
   let mut fractional = false
+  let mut point = 0
   let mut digits = 0
-  let mut trailing = 0
-  let mut nonzero = false
-  let mut in_exponent = false
-  let mut sign = 1
-  let mut exponent = 0
-  for c in token.iter() {
-    if in_exponent {
-      if c == '-' {
-        sign = -1
-      } else if c != '+' && exponent <= 2_000_000 {
-        // Above the input length, additional digits cannot affect integrality.
-        exponent = exponent * 10 + (c.to_int() - '0'.to_int())
-      }
-    } else if c == 'e' || c == 'E' {
-      in_exponent = true
-    } else if c == '.' {
+  let mut significant = 0
+  for c in mantissa {
+    if c == '.' {
       fractional = true
-    } else if c != '-' {
+      continue
+    }
+    if digits == 0 && c == '0' {
       if fractional {
-        digits += 1
+        point -= 1
       }
-      if c == '0' {
-        trailing += 1
-      } else {
-        nonzero = true
-        trailing = 0
+      continue
+    }
+    if !fractional {
+      point += 1
+    }
+    if digits < SPECTRUM_DECIMAL_DIGITS {
+      prefix.write_char(c)
+    }
+    digits += 1
+    if c != '0' {
+      significant = digits
+    }
+  }
+  if digits == 0 {
+    return Some("\{sign}0")
+  }
+  // Only stop when even the entire mantissa cannot cancel the exponent.
+  let limit = mantissa.length().to_int64() + 324L
+  let mut shift = 0L
+  for c in exponent {
+    if c >= '0' && c <= '9' {
+      shift = shift * 10L + (c.to_int() - '0').to_int64()
+      if shift > limit {
+        break
       }
     }
   }
-  if !nonzero {
-    value == 0.0
+  let point = if exponent is [_, '-', ..] {
+    point.to_int64() - shift
   } else {
-    value > 0.0 && sign * exponent >= digits - trailing
+    point.to_int64() + shift
+  }
+  // A nonzero decimal is integral exactly when every significant digit
+  // lies to the left of the point, independent of binary64 rounding.
+  if point > 309L || (degree && point < significant.to_int64()) {
+    return None
+  }
+  if point < -323L {
+    // Preserve the sign and nonzero status until we know the field: this
+    // rounds to signed zero as a coefficient but is never a valid degree.
+    return Some("\{sign}1e-325")
+  }
+  let kept = if significant > SPECTRUM_DECIMAL_DIGITS {
+    prefix.to_string() + "1"
+  } else {
+    prefix.to_string()[:significant].to_owned()
+  }
+  Some("\{sign}\{kept}e\{point.to_int() - kept.length()}")
+}
+
+///|
+fn spectrum_number(token : String, degree~ : Bool = false) -> Double? {
+  guard compact_spectrum_decimal(token, degree~) is Some(number) else {
+    return None
+  }
+  let parsed = @json.parse(number) catch { _ => return None }
+  match parsed {
+    Number(d, ..) => Some(d)
+    _ => None
   }
 }

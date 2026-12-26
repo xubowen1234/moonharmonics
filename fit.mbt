@@ -29,63 +29,83 @@ pub fn FitResult::diagonal_ratio(self : FitResult) -> Double {
 }
 
 ///|
-/// Compensated weighted average of centered observations. Normalize weights
-/// within this group, not against the largest weight in some other group.
+/// For a finite binary64 x, return (m, s) with x = m * 2^(s-1074).
+/// Keep the shift separate so the product needs only two 53-bit operands.
+fn fit_parts(x : Double) -> (@bigint.BigInt, Int32) {
+  let bits = x.abs().reinterpret_as_int64()
+  let exponent = (bits >> 52).to_int()
+  let fraction = bits & 0x000fffffffffffffL
+  let m = if exponent == 0 { fraction } else { fraction + 0x0010000000000000L }
+  (
+    @bigint.BigInt::from_int64(if x < 0.0 { -m } else { m }),
+    @cmp.maximum(0, exponent - 1),
+  )
+}
+
+///|
+/// Sum before dividing. Normalizing each weight by the maximum, or even
+/// rounding each product once, can erase a signal recovered by cancellation.
+/// With <=4096 rows the exact product sum needs at most 4208 bits. Only weighted
+/// means (global or by direction) take this path; QR stays in Double.
 fn group_offset(
   indices : Array[Int32],
   values : Array[Double],
   weights : Array[Double],
   anchor : Double,
 ) -> (Double, Double) {
-  let mut max_weight = 0.0
+  let mut total = @bigint.BigInt::from_int(0)
+  let mut sum = total
   for i in indices {
-    max_weight = @cmp.maximum(max_weight, weights[i])
+    let (w, ws) = fit_parts(weights[i])
+    let (v, vs) = fit_parts(values[i])
+    total += w << ws
+    sum += (w * v) << (ws + vs)
   }
-  // Reserve 12 bits for up to 4096 rows. Collect tiny products separately:
-  // large opposite observations may cancel *within* a group. Return the
-  // mean and its binary scale to defer rounding until after the solve.
-  let root_weight = max_weight.sqrt()
-  let mut tiny = 0.0
-  let mut tiny_error = 0.0
-  let mut sum = 0.0
-  let mut correction = 0.0
-  let mut total = 0.0
-  let mut low = 0.0
-  for i in indices {
-    let weight = weights[i] / max_weight
-    let centered = values[i] - anchor
-    let subnormal_weight = weight < 2.2250738585072014e-308
-    let w = if subnormal_weight { weights[i].sqrt() / root_weight } else { 1.0 }
-    let product = if subnormal_weight {
-      centered * w * w
-    } else {
-      centered * weight
-    }
-    if product.abs() < 0x1.0p-512 {
-      let boosted = if !subnormal_weight {
-        centered * (weight * 0x1.0p512)
-      } else if centered.abs() <= 1.0 {
-        centered * 0x1.0p512 * w * w
-      } else {
-        centered * w * (w * 0x1.0p512)
-      }
-      tiny_error += sum_error(tiny, boosted)
-      tiny += boosted
-    } else {
-      let term = product * 0x1.0p-12
-      correction += sum_error(sum, term)
-      sum += term
-    }
-    low += sum_error(total, weight)
-    total += weight
+  if anchor != 0.0 {
+    let (base, shift) = fit_parts(anchor)
+    sum -= (total * base) << shift
   }
-  let main = sum + correction
-  let extra = tiny + tiny_error
-  if anchor == 0.0 && main.abs() < 0x1.0p-256 && (main != 0.0 || extra != 0.0) {
-    ((main * 0x1.0p524 + extra) / (total + low), 0x1.0p512)
+  if sum.is_zero() {
+    return (0.0, 1.0)
+  }
+  // sum / total is in units of 2^-1074. Carry a common binary boost for
+  // very small means through coefficient normalization or the QR solve.
+  let magnitude = sum.abs()
+  let boost = anchor == 0.0 &&
+    magnitude.bit_length() - total.bit_length() < 1074 - 256
+  let n = if boost { magnitude << 512 } else { magnitude }
+  // Find the binary64 spacing in those units, clamped to one for subnormals.
+  let top = n.bit_length() - total.bit_length()
+  let shift = if top <= 52 {
+    0
+  } else if n < total << top {
+    top - 53
   } else {
-    ((main + extra * 0x1.0p-524) / (total + low) * 0x1.0p12, 1.0)
+    top - 52
   }
+  let denominator = total << shift
+  let (q, r) = n.div_rem(denominator)
+  let twice = r << 1
+  let mantissa = q.to_int64()
+  let rounded = if twice > denominator ||
+    (twice == denominator && (mantissa & 1L) != 0L) {
+    mantissa + 1L
+  } else {
+    mantissa
+  }
+  let offset = @math.scalbn(rounded.to_double(), shift - 1074)
+  (
+    if sum.compare_int(0) < 0 {
+      -offset
+    } else {
+      offset
+    },
+    if boost {
+      0x1.0p512
+    } else {
+      1.0
+    },
+  )
 }
 
 ///|
@@ -121,8 +141,7 @@ pub fn fit_weighted(
     return Err(InvalidInput("invalid relative QR rank tolerance"))
   }
   let mut max_weight = 0.0
-  let mut anchor = 0.0
-  let mut active_rows = 0
+  let active_indices : Array[Int32] = []
   let mut largest = 0.0
   let mut smallest = 1.0
   let mut min_weight = 1.7976931348623157e308
@@ -130,14 +149,9 @@ pub fn fit_weighted(
     if !finite(values[i]) || !finite(weights[i]) || weights[i] < 0.0 {
       return Err(InvalidInput("fit data or weights invalid"))
     }
-    // A deterministic high-confidence origin for fitting small variations.
-    if weights[i] > max_weight ||
-      (weights[i] == max_weight && values[i] < anchor) {
-      max_weight = weights[i]
-      anchor = values[i]
-    }
     if weights[i] > 0.0 {
-      active_rows = active_rows + 1
+      active_indices.push(i)
+      max_weight = @cmp.maximum(max_weight, weights[i])
       let magnitude = values[i].abs()
       largest = @cmp.maximum(largest, magnitude)
       if magnitude != 0.0 {
@@ -151,6 +165,7 @@ pub fn fit_weighted(
   }
   // Zero-weight observations have no role in scaling, QR, rank or residuals.
   // Keep validating them above so NaN/Inf input policy is unchanged.
+  let active_rows = active_indices.length()
   if active_rows < cols {
     return Err(SingularSystem(active_rows))
   }
@@ -165,16 +180,19 @@ pub fn fit_weighted(
     1.0
   }
   let sqrt_max_weight = max_weight.sqrt()
-  let mut halve = false
-  anchor *= data_scale
+  let mut difference_overflows = false
+  // A single heaviest row is not invariant under splitting a measurement.
+  // Use the exact weighted sum for the origin, and only center a cluster:
+  // the RMS displacement must be small compared with its mean. Do not
+  // add an offset back to recover the DC-only answer after cancellation.
+  let (mean, mean_scale) = group_offset(active_indices, values, weights, 0.0)
+  let mut anchor = mean * (data_scale / mean_scale)
+  let mut spread = 0.0
+  let mut mass = 0.0
   let matrix : Array[Array[Double]] = []
   let rhs : Array[Double] = []
-  let active_indices : Array[Int32] = []
   let row_weights : Array[Double] = []
-  for i = 0; i < rows; i = i + 1 {
-    if weights[i] == 0.0 {
-      continue
-    }
+  for i in active_indices {
     // sqrt(w/max_w) can underflow before sqrt; this order retains tiny rows.
     let w = weights[i].sqrt() / sqrt_max_weight
     if degree > 0 {
@@ -184,27 +202,30 @@ pub fn fit_weighted(
       }
       matrix.push(row)
     }
-    // Center clustered observations only. An insignificant outlier may
-    // have a finite weighted displacement even when the raw difference
-    // exceeds Double.max. Test it at half scale instead of losing the
-    // anchor and measuring roundoff from the dominant DC component.
-    let delta = values[i] * data_scale - anchor
-    if !finite(delta) {
-      halve = true
-      if (0.5 * values[i] - 0.5 * anchor).abs() * w > anchor.abs() * 0.25 {
-        anchor = 0.0
-      }
-    } else if delta.abs() * w > anchor.abs() * 0.5 {
-      anchor = 0.0
-    }
-    active_indices.push(i)
     row_weights.push(w)
+    if anchor != 0.0 {
+      // An opposite outlier can overflow subtraction even if its
+      // weighted contribution is negligible. Compare at half scale.
+      let y = values[i] * data_scale
+      let delta = y - anchor
+      let relative = if finite(delta) {
+        delta * w / anchor
+      } else {
+        difference_overflows = true
+        (0.5 * y - 0.5 * anchor) * w / (0.5 * anchor)
+      }
+      spread += relative * relative
+      mass += w * w
+    }
   }
-  // Apply the common scale only when centering survived every row.
-  // The tiny-data boost above cannot overflow a difference.
-  if halve && anchor != 0.0 {
-    anchor *= 0.5
-    data_scale = 0.5
+  if spread > 0.25 * mass {
+    anchor = 0.0
+  }
+  // Only scale the raw observations if subtracting the origin needs it.
+  // A large observation may cancel exactly within its direction group.
+  if anchor != 0.0 && difference_overflows {
+    anchor *= 0.125
+    data_scale = 0.125
   }
   let values = if data_scale == 1.0 {
     values
@@ -219,10 +240,13 @@ pub fn fit_weighted(
   }
   let rows = active_rows
   if degree == 0 {
-    let (offset, k) = group_offset(active_indices, values, weights, anchor)
-    let mean = anchor * k + offset
-    let spectrum = match
-      Spectrum::new(0, [mean * (4.0 * @math.PI).sqrt() / k]) {
+    let offset = if anchor == 0.0 {
+      mean * (data_scale / mean_scale)
+    } else {
+      group_offset(active_indices, values, weights, anchor).0
+    }
+    let dc = mean * (4.0 * @math.PI).sqrt() * (data_scale / mean_scale)
+    let spectrum = match Spectrum::new(0, [dc]) {
       Ok(result) => result
       Err(error) => return Err(error)
     }
@@ -235,7 +259,7 @@ pub fn fit_weighted(
       weights,
       sqrt_max_weight,
       anchor,
-      Some(offset / k),
+      Some(offset),
       data_scale,
     )
   }
@@ -269,7 +293,12 @@ pub fn fit_weighted(
     } else {
       group_offset(indices, values, weights, anchor)
     }
-    rhs_scale = @cmp.maximum(rhs_scale, k)
+    // Use the same scale for a singleton and a group with that mean.
+    // Large opposing observations can prevent the initial data boost but
+    // cancel in the groups; protect the remaining signal before weighting.
+    if k > 1.0 || (offset != 0.0 && offset.abs() < 0x1.0p-256) {
+      rhs_scale = 0x1.0p512
+    }
     if k == 1.0 && offset.abs() >= 0x1.0p400 {
       large_offset = true
     }
@@ -406,9 +435,27 @@ pub fn fit_weighted(
     }
     solution[k] = sum / matrix[k][k]
   }
+  // Bound the temporary spectrum using the actual QR solution, not just
+  // the origin. The centered DC can overflow before the origin is restored.
+  // At L<=12, Cauchy-Schwarz and the addition theorem bound a prediction by
+  // 169/sqrt(4*pi) < 48 times the largest coefficient. Reserve six bits for
+  // evaluations and compute residuals in the same units; rescale only once.
+  let mut headroom = 1.0
+  for c in solution {
+    if c.abs() * value_scale / rhs_scale >= 0x1.0p1018 {
+      headroom = 0x1.0p-6
+      break
+    }
+  }
   let coefficients = Array::make(cols, 0.0)
+  let amplitude = value_scale * headroom
   for j = 0; j < cols; j = j + 1 {
-    coefficients[permutation[j]] = solution[j] * value_scale / rhs_scale
+    coefficients[permutation[j]] = solution[j] * amplitude / rhs_scale
+  }
+  let values = if headroom == 1.0 {
+    values
+  } else {
+    values.map(v => v * headroom)
   }
   let spectrum = match Spectrum::new(degree, coefficients) {
     Ok(s) => s
@@ -422,9 +469,9 @@ pub fn fit_weighted(
     active_indices,
     weights,
     sqrt_max_weight,
-    anchor,
+    anchor * headroom,
     None,
-    data_scale,
+    data_scale * headroom,
   )
 }
 

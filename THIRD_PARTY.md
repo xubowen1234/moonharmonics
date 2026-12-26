@@ -4,7 +4,7 @@ MoonHarmonics 的生产实现是依据数学公式独立编写的 MoonBit 代码
 
 | 项目或资料 | 许可证/用途 | 本仓库边界 |
 |---|---|---|
-| moonbitlang/core，https://github.com/moonbitlang/core | Apache-2.0；数学、JSON、基础容器与调试接口 | 工具链提供的运行依赖，未 vendoring 源码 |
+| moonbitlang/core，https://github.com/moonbitlang/core | Apache-2.0；数学、BigInt 精确累加、JSON、基础容器与调试接口 | 工具链提供的运行依赖，未 vendoring 源码 |
 | NumPy 2.3.4，https://github.com/numpy/numpy | BSD-3-Clause（项目本身）；数组、范数与误差比较 | 与 SciPy 1.16.3 一起用于开发期验证，不随本包分发 |
 | SciPy，https://github.com/scipy/scipy | BSD-3-Clause；开发参考 `sph_harm_y`、`roots_legendre` 、空间 `Rotation`、Padé `expm` 与 SVD `lstsq` | CI 按精确版本安装；本库无 Python 运行时依赖，未复制实现 |
 | SHTOOLS，https://github.com/SHTOOLS/SHTOOLS | BSD-3-Clause；成熟球面谱处理能力对照 | 阅读 README、许可证以界定用途与边界，未复制代码，不兼容其所有约定/API |
