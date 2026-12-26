@@ -84,17 +84,18 @@ fn Spectrum::gradient_part(
   // poles. The diagonal derivative is m*cos(theta)*q_mm/sin(theta).
   // The zonal derivative has a separate common factor of sin(theta).
   let (base, deferred) = polar_factors(s)
-  let q = legendre_factors(self.degree, x, base, divide_sin=true)
+  let (odd, even, equator) = equator_factors(x)
+  let q = legendre_factors(self.degree, odd, even, base, divide_sin=true)
   let derivative = Array::make(self.size(), 0.0)
   for m = 0; m <= self.degree; m = m + 1 {
     let sine = if m == 0 { 1.0 } else { s * s }
     if m > 0 {
-      derivative[index_of(m, m)] = m.to_double() * x * q[index_of(m, m)]
+      derivative[index_of(m, m)] = m.to_double() * odd * q[index_of(m, m)]
     }
     if m < self.degree {
       let factor = (2.0 * m.to_double() + 3.0).sqrt()
       derivative[index_of(m + 1, m)] = factor *
-        (-sine * q[index_of(m, m)] + x * derivative[index_of(m, m)])
+        (-sine * q[index_of(m, m)] + even * derivative[index_of(m, m)])
     }
     for l = m + 2; l <= self.degree; l = l + 1 {
       let ld = l.to_double()
@@ -103,8 +104,12 @@ fn Spectrum::gradient_part(
       let b = ((2.0 * ld + 1.0) *
       ((ld - 1.0) * (ld - 1.0) - md * md) /
       ((2.0 * ld - 3.0) * (ld * ld - md * md))).sqrt()
+      let transition = if (l - m) % 2 == 0 { odd } else { even }
       derivative[index_of(l, m)] = a *
-        (-sine * q[index_of(l - 1, m)] + x * derivative[index_of(l - 1, m)]) -
+        (
+          -sine * q[index_of(l - 1, m)] +
+          transition * derivative[index_of(l - 1, m)]
+        ) -
         b * derivative[index_of(l - 2, m)]
     }
   }
@@ -113,7 +118,11 @@ fn Spectrum::gradient_part(
   let mut ct = 0.0
   let mut cp = 0.0
   for l in 1..<=self.degree {
-    let zonal = coeffs[index_of(l, 0)] * scale * s * derivative[index_of(l, 0)]
+    let zonal = polar_product(
+      coeffs[index_of(l, 0)] * scale * s,
+      derivative[index_of(l, 0)],
+      (l + 1) % 2 * equator,
+    )
     ct += sum_error(dt, zonal)
     dt += zonal
     let mut c = 1.0
@@ -127,10 +136,14 @@ fn Spectrum::gradient_part(
       let shift = deferred * (m - 1)
       let polar = 2.0.sqrt() * derivative[index_of(l, m)]
       let azimuth = 2.0.sqrt() * q[index_of(l, m)] * m.to_double()
-      let t1 = polar_product(pos, polar * c, shift)
-      let t2 = polar_product(neg, polar * sn, shift)
-      let p1 = polar_product(pos, -azimuth * sn, shift)
-      let p2 = polar_product(neg, azimuth * c, shift)
+      let (cosine, c_shift) = polar_factors(c)
+      let (sine, s_shift) = polar_factors(sn)
+      let dt_shift = shift + (l - m + 1) % 2 * equator
+      let dp_shift = shift + (l - m) % 2 * equator
+      let t1 = polar_product(pos, polar * cosine, dt_shift + c_shift)
+      let t2 = polar_product(neg, polar * sine, dt_shift + s_shift)
+      let p1 = polar_product(pos, -azimuth * sine, dp_shift + s_shift)
+      let p2 = polar_product(neg, azimuth * cosine, dp_shift + c_shift)
       ct += sum_error(dt, t1)
       dt += t1
       ct += sum_error(dt, t2)
@@ -143,8 +156,8 @@ fn Spectrum::gradient_part(
   }
   let cphi = direction.cp
   let sphi = direction.sp
-  let gx = (x * cphi * dt - sphi * dp + (x * cphi * ct - sphi * cp)) / scale
-  let gy = (x * sphi * dt + cphi * dp + (x * sphi * ct + cphi * cp)) / scale
+  let gx = (x * dt * cphi - sphi * dp + (x * ct * cphi - sphi * cp)) / scale
+  let gy = (x * dt * sphi + cphi * dp + (x * ct * sphi + cphi * cp)) / scale
   let gz = -s * (dt + ct) / scale
   if !finite(gx) || !finite(gy) || !finite(gz) {
     Err(InvalidInput("gradient overflow"))

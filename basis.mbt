@@ -12,14 +12,14 @@ pub fn real_basis(
 }
 
 ///|
-/// Split sin(theta) into a mantissa and a binary exponent. For L <= 64,
+/// Split a signed angular factor into a mantissa and a binary exponent. For L <= 64,
 /// (1e-4)^L is still normal, so ordinary directions need no rescaling.
 /// Near a pole each recurrence for order m shares the exponent m*shift.
 fn polar_factors(s : Double) -> (Double, Int32) {
-  if s == 0.0 || s >= 1.0e-4 {
+  if s == 0.0 || s.abs() >= 1.0e-4 {
     return (s, 0)
   }
-  let shift = @math.log2(s).floor().to_int() + 1
+  let shift = @math.log2(s.abs()).floor().to_int() + 1
   (@math.scalbn(s, -shift), shift)
 }
 
@@ -46,10 +46,11 @@ fn basis_terms(
   amplitude : (Int32) -> Double,
 ) -> Array[Double] {
   let (s, deferred) = polar_factors(direction.st)
-  let q = legendre_factors(degree, direction.ct, s)
+  let (odd, even, equator) = equator_factors(direction.ct)
+  let q = legendre_factors(degree, odd, even, s)
   for l in 0..<=degree {
     let i = index_of(l, 0)
-    q[i] *= amplitude(i)
+    q[i] = polar_product(amplitude(i), q[i], l % 2 * equator)
   }
   let root_two = 2.0.sqrt()
   let mut c = 1.0
@@ -58,14 +59,15 @@ fn basis_terms(
     let (next_c, next_s) = direction.next_phase(m, c, sphi)
     c = next_c
     sphi = next_s
-    let cosine = root_two * c
-    let sine = root_two * sphi
+    let (cosine, c_shift) = polar_factors(c)
+    let (sine, s_shift) = polar_factors(sphi)
     for l = m; l <= degree; l = l + 1 {
       let pos = index_of(l, m)
       let neg = index_of(l, -m)
-      let value = q[pos]
-      q[pos] = polar_product(amplitude(pos), value * cosine, deferred * m)
-      q[neg] = polar_product(amplitude(neg), value * sine, deferred * m)
+      let shift = deferred * m + (l - m) % 2 * equator
+      let value = q[pos] * root_two
+      q[pos] = polar_product(amplitude(pos), value * cosine, shift + c_shift)
+      q[neg] = polar_product(amplitude(neg), value * sine, shift + s_shift)
     }
   }
   q

@@ -41,8 +41,8 @@ pub fn Direction::rotate_zyz(
 
 ///|
 /// Active y rotation through exp(beta G_l), evaluated by bounded Taylor steps.
-/// Each step has ||h G_l||_infinity < 1/2. Eighteen terms avoid factorial
-/// cancellation in high-degree Wigner sums. Work O(L^3 |beta|), storage O(L^2).
+/// Each step has ||h G_l||_infinity < 1/2. Allow enough powers of the
+/// generator to reach distant orders even when the initial band is sparse.
 pub fn Spectrum::rotate_y(
   self : Spectrum,
   angle : Double,
@@ -72,19 +72,40 @@ pub fn Spectrum::rotate_y(
     values[3] = x
     values[2] = z
   }
+  // Factor out a half turn rather than recovering tiny near-pi entries
+  // by cancellation across a long series of steps. Keep the sine of the
+  // original angle: subtracting a rounded PI would lose the small offset.
+  let flipped = beta.abs() > @math.PI / 2.0
+  let angle = if flipped {
+    @math.atan2(-@math.sin(beta), -@math.cos(beta))
+  } else {
+    beta
+  }
   let root_two = 2.0.sqrt()
   // At a quarter turn the input x-reflection becomes a z-reflection.
   // Propagate even and odd |m| separately; their allowed outputs are
   // disjoint. Never subtract a large forbidden mode from a small one.
   let groups = if beta.abs() == @math.PI / 2.0 { 2 } else { 1 }
   for l in 2..<=self.degree {
+    // Scaling an entire band down to provide headroom must not erase a
+    // subnormal input in an unrelated order. Use linearity only when needed.
+    let mut tiny = false
+    let mut normal = false
     for m in -l..<=l {
+      let a = values[index_of(l, m)].abs()
+      tiny = tiny || (a != 0.0 && a < 1.0e-280)
+      normal = normal || a >= 1.0e-280
       values[index_of(l, m)] = 0.0
     }
-    for group in 0..<groups {
+    let split = tiny && normal
+    let passes = if split { 2 * groups } else { groups }
+    for pass in 0..<passes {
+      let group = pass % groups
       let input = fn(m : Int32) {
-        if m.abs() % groups == group {
-          self.coefficients[index_of(l, m)]
+        let v = self.coefficients[index_of(l, m)]
+        if m.abs() % groups == group &&
+          (!split || (v.abs() < 1.0e-280) == (pass >= groups)) {
+          v
         } else {
           0.0
         }
@@ -101,16 +122,18 @@ pub fn Spectrum::rotate_y(
       if real_peak == 0.0 && imag_peak == 0.0 {
         continue
       }
-      let real_scale = if real_peak == 0.0 { 1.0 } else { real_peak }
-      let imag_scale = if imag_peak == 0.0 { 1.0 } else { imag_peak }
+      // Reserve headroom for G without dividing a huge coefficient down
+      // to unity: a small power of h may underflow before rescaling back.
+      let real_scale = accumulation_scale(real_peak)
+      let imag_scale = accumulation_scale(imag_peak)
       // Complex expansion a_m=(c_m-i*c_-m)/sqrt(2); a_-m=(-1)^m conj(a_m).
       let re = Array::make(n, 0.0)
       let im = Array::make(n, 0.0)
-      re[l] = input(0) / real_scale
+      re[l] = input(0) * real_scale
       for m = 1; m <= l; m = m + 1 {
         let sign = if m % 2 == 0 { 1.0 } else { -1.0 }
-        re[l + m] = input(m) / real_scale / root_two
-        im[l + m] = -input(-m) / imag_scale / root_two
+        re[l + m] = input(m) * real_scale / root_two
+        im[l + m] = -input(-m) * imag_scale / root_two
         re[l - m] = sign * re[l + m]
         im[l - m] = -sign * im[l + m]
       }
@@ -122,9 +145,9 @@ pub fn Spectrum::rotate_y(
       }
       let steps = @cmp.maximum(
         1,
-        (2.0 * (l + 1).to_double() * beta.abs()).ceil().to_int(),
+        (2.0 * (l + 1).to_double() * angle.abs()).ceil().to_int(),
       )
-      let h = beta / steps.to_double()
+      let h = angle / steps.to_double()
       let term_re = Array::make(n, 0.0)
       let term_im = Array::make(n, 0.0)
       let next_re = Array::make(n, 0.0)
@@ -134,8 +157,12 @@ pub fn Spectrum::rotate_y(
           term_re[i] = re[i]
           term_im[i] = im[i]
         }
-        for k = 1; k <= 18; k = k + 1 {
-          let factor = h / k.to_double()
+        // One multiplication moves only one order. A bound on the norm
+        // of the tail alone does not protect a weak component at distance l.
+        // Allow 18 further terms and check both parities before stopping.
+        let mut quiet = 0
+        for k = 1; k <= l + 18; k = k + 1 {
+          let divisor = k.to_double()
           for i = 0; i < n; i = i + 1 {
             let upper_re = if i + 1 < n {
               edge[i] * term_re[i + 1]
@@ -157,26 +184,42 @@ pub fn Spectrum::rotate_y(
             } else {
               0.0
             }
-            next_re[i] = factor * (upper_re - lower_re)
-            next_im[i] = factor * (upper_im - lower_im)
+            next_re[i] = (upper_re - lower_re) * h / divisor
+            next_im[i] = (upper_im - lower_im) * h / divisor
           }
+          let mut changed = k < 18
           for i = 0; i < n; i = i + 1 {
             term_re[i] = next_re[i]
             term_im[i] = next_im[i]
-            re[i] = re[i] + term_re[i]
-            im[i] = im[i] + term_im[i]
+            let r = re[i] + term_re[i]
+            let v = im[i] + term_im[i]
+            changed = changed || r != re[i] || v != im[i]
+            re[i] = r
+            im[i] = v
+          }
+          quiet = if changed { 0 } else { quiet + 1 }
+          if quiet == 2 {
+            break
           }
         }
       }
+      let real_sign = if flipped && l % 2 == 1 { -1.0 } else { 1.0 }
+      let imag_sign = if flipped { -real_sign } else { real_sign }
       if l % groups == group {
-        values[index_of(l, 0)] = re[l] * real_scale
+        values[index_of(l, 0)] += real_sign * re[l] / real_scale
       }
       for m in 1..<=l {
         if (l + m) % groups == group {
-          values[index_of(l, m)] = re[l + m] * root_two * real_scale
+          values[index_of(l, m)] += real_sign *
+            re[l + m] *
+            root_two /
+            real_scale
         }
         if (l + m + 1) % groups == group {
-          values[index_of(l, -m)] = -im[l + m] * root_two * imag_scale
+          values[index_of(l, -m)] += -imag_sign *
+            im[l + m] *
+            root_two /
+            imag_scale
         }
       }
     }

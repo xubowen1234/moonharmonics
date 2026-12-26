@@ -12,17 +12,36 @@ pub fn normalized_legendre(
   if !finite(x) || x < -1.0 || x > 1.0 {
     return Err(InvalidInput("Legendre argument outside [-1,1]"))
   }
-  Ok(
-    legendre_factors(degree, x, @cmp.maximum(0.0, (1.0 - x) * (1.0 + x)).sqrt()),
-  )
+  let (odd, even, shift) = equator_factors(x)
+  let s = @cmp.maximum(0.0, (1.0 - x) * (1.0 + x)).sqrt()
+  let values = legendre_factors(degree, odd, even, s)
+  if shift != 0 {
+    for l in 1..<=degree {
+      for m = l - 1; m >= 0; m = m - 2 {
+        let i = index_of(l, m)
+        values[i] = @math.scalbn(values[i], shift)
+      }
+    }
+  }
+  Ok(values)
 }
 
-// Supplying sine directly preserves relative precision in angular derivatives near poles.
+///|
+/// q_lm is odd in x when l-m is odd. Defer one exponent on those rows:
+/// the even -> odd transition divides x by 2^shift; the reverse restores it.
+/// The theta derivative has opposite parity and uses the same two factors.
+fn equator_factors(x : Double) -> (Double, Double, Int32) {
+  let (odd, shift) = polar_factors(x)
+  let even = if shift == 0 { x } else { @math.scalbn(x, shift) }
+  (odd, even, shift)
+}
 
 ///|
+/// Supplied sine preserves relative precision in angular derivatives near poles.
 fn legendre_factors(
   degree : Int32,
-  x : Double,
+  odd : Double,
+  even : Double,
   s : Double,
   divide_sin~ : Bool = false,
 ) -> Array[Double] {
@@ -40,7 +59,7 @@ fn legendre_factors(
     }
     if m < degree {
       values[index_of(m + 1, m)] = (2.0 * m.to_double() + 3.0).sqrt() *
-        x *
+        odd *
         values[index_of(m, m)]
     }
     for l = m + 2; l <= degree; l = l + 1 {
@@ -51,6 +70,7 @@ fn legendre_factors(
       let b = ((2.0 * ld + 1.0) *
       ((ld - 1.0) * (ld - 1.0) - md * md) /
       ((2.0 * ld - 3.0) * denom)).sqrt()
+      let x = if (l - m) % 2 == 1 { odd } else { even }
       values[index_of(l, m)] = a * x * values[index_of(l - 1, m)] -
         b * values[index_of(l - 2, m)]
     }
