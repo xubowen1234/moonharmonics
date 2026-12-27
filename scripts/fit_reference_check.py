@@ -34,7 +34,8 @@ def main():
     if run.returncode:
         raise RuntimeError(run.stderr)
     records = [json.loads(line) for line in run.stdout.splitlines() if line.startswith('{')]
-    assert len(records) == 40, len(records)
+    if len(records) != 40:
+        raise AssertionError(f'fit reference output count: expected 40, got {len(records)}')
     comparisons = 0
     max_coefficient_error = 0.0
     max_rms_error = 0.0
@@ -70,14 +71,23 @@ def main():
             expected = solution * sy
             residual = (b @ solution - y / sy) * rootw
             expected_rms = float(np.linalg.norm(residual) / np.linalg.norm(rootw) * sy)
-        assert rank == (degree + 1)**2 == record['rank']
+        expected_rank = (degree + 1)**2
+        if rank != expected_rank or record['rank'] != expected_rank:
+            raise AssertionError(f"degree {degree}: expected rank {expected_rank}, "
+                                 f"reference {rank}, got {record['rank']}")
+        if actual.shape != expected.shape:
+            raise AssertionError(f'degree {degree}: expected coefficient shape {expected.shape}, got {actual.shape}')
+        if not np.all(np.isfinite(actual)) or not math.isfinite(record['rms']):
+            raise AssertionError(f'degree {degree}: non-finite coefficients or RMS')
         scale = max(float(np.max(np.abs(expected))), 1e-308)
         coefficient_error = float(np.max(np.abs(actual / scale - expected / scale)))
         rms_scale = max(abs(expected_rms), 1e-308)
         rms_error = abs(record['rms'] / rms_scale - expected_rms / rms_scale)
-        assert np.all(np.isfinite(actual)) and math.isfinite(record['rms'])
-        assert coefficient_error <= 2e-12, (degree, coefficient_error)
-        assert rms_error <= 2e-11, (degree, rms_error, expected_rms, record['rms'])
+        if not coefficient_error <= 2e-12:
+            raise AssertionError(f'degree {degree}: scaled coefficient error {coefficient_error}, tolerance 2e-12')
+        if not rms_error <= 2e-11:
+            raise AssertionError(f"degree {degree}: relative RMS error {rms_error}, tolerance 2e-11, "
+                                 f"expected {expected_rms}, got {record['rms']}")
         max_coefficient_error = max(max_coefficient_error, coefficient_error)
         max_rms_error = max(max_rms_error, rms_error)
         comparisons += actual.size + 2

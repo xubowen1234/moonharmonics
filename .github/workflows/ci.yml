@@ -53,5 +53,6 @@ jobs:
       - name: Independent numerical reference
         run: |
           python -m pip install 'numpy==2.3.4' 'scipy==1.16.3'
+          python -O scripts/test_reference_checks.py
           python scripts/reference_check.py --target ${{ matrix.target }}
           python scripts/fit_reference_check.py --target ${{ matrix.target }}

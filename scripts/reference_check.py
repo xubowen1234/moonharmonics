@@ -22,17 +22,21 @@ def main():
     run=subprocess.run(['moon','run','tools/reference','--target',args.target],cwd=root,text=True,capture_output=True,encoding='utf-8')
     if run.returncode: raise RuntimeError(run.stderr)
     records=[json.loads(line) for line in run.stdout.splitlines() if line.startswith('{')]
-    assert len(records)==56, f'unexpected reference output count {len(records)}'
+    if len(records) != 56:
+        raise AssertionError(f'reference output count: expected 56, got {len(records)}')
     metrics={};comparisons=0
     def check(name,actual,expected,tolerance):
         nonlocal comparisons
         a=np.asarray(actual);e=np.asarray(expected)
-        assert a.shape==e.shape,(name,a.shape,e.shape)
-        assert np.all(np.isfinite(a)),name
+        if a.shape != e.shape:
+            raise AssertionError(f'{name}: expected shape {e.shape}, got {a.shape}')
+        if not np.all(np.isfinite(a)):
+            raise AssertionError(f'{name}: non-finite result')
         error=float(np.max(np.abs(a-e)))
+        if not error <= tolerance:
+            raise AssertionError(f'{name}: absolute error {error}, tolerance {tolerance}')
         metrics[name]=max(metrics.get(name,0.0),error)
         comparisons+=a.size
-        assert error<=tolerance, (name,error,tolerance)
     nodes,weights=roots_legendre(17)
     theta=np.repeat(np.arccos(nodes),33)
     phi=np.tile(np.arange(33)*2*math.pi/33,17)
@@ -91,7 +95,8 @@ def main():
             b=basis(2,t,p);i=np.arange(len(t));weight=(i%7+1).astype(float)
             values=2+np.sin(t)*np.cos(p)-3*np.sin(t)*np.sin(p)+np.cos(t)+.01*np.sin(3*i)
             expected,_,rank,_=lstsq(b*np.sqrt(weight)[:,None],values*np.sqrt(weight),lapack_driver='gelsd')
-            assert rank==9
+            if rank != 9:
+                raise AssertionError(f'fit: expected SVD rank 9, got {rank}')
             rms=math.sqrt(np.dot(weight,(b@expected-values)**2)/sum(weight))
             check('fit_coefficients',v[0],expected,2e-12)
             check('fit_weighted_rms',v[1],rms,2e-13)
